@@ -1186,6 +1186,9 @@ fn tables(t: &Types) -> R<String> {
         if bytes.is_empty() {
             return Err("a table with no room for its elements".into());
         }
+        if t.world.exe.has_pointer(*at, bytes.len() as u32) {
+            return Err("a table of addresses in the exe".into());
+        }
         let one = |b: &[u8]| {
             let v = b.iter().rev().fold(0u64, |v, b| v << 8 | *b as u64);
             let s = (v << (64 - 8 * n)) as i64 >> (64 - 8 * n);

@@ -162,6 +162,8 @@ pub struct Exe {
     sections: Vec<(u32, u32, u32)>,
     /// Data: address, size, place in the file, may be written.
     data: Vec<(u32, u32, u32, bool)>,
+    /// Where the exe holds full addresses, and what they lead to.
+    pointers: BTreeMap<u32, u32>,
     pub entry: u32,
 }
 
@@ -186,10 +188,42 @@ impl Exe {
                     data.push((u32_(s + 12)?, size, u32_(s + 20)?, flags & 0x8000_0000 != 0));
                 }
             }
-            Some(Exe { entry: u32_(pe + 24 + 16)?, sections, data, bytes: vec![] })
+            Some(Exe { entry: u32_(pe + 24 + 16)?, sections, data, pointers: BTreeMap::new(), bytes: vec![] })
         };
         let e = parse().ok_or(format!("{} is not a 64-bit Windows exe", path.display()))?;
-        Ok(Exe { bytes, ..e })
+        let mut e = Exe { bytes, ..e };
+        e.pointers = e.relocations().unwrap_or_default();
+        Ok(e)
+    }
+
+    /// The list that Windows uses to move the exe names every full address in it.
+    fn relocations(&self) -> Option<BTreeMap<u32, u32>> {
+        let u32_ = |b: &[u8]| b.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let opt = u32_(self.bytes.get(0x3c..)?)? as usize + 24;
+        let base = u32_(self.bytes.get(opt + 24..)?)? as u64 | (u32_(self.bytes.get(opt + 28..)?)? as u64) << 32;
+        let (at, size) = (u32_(self.bytes.get(opt + 152..)?)?, u32_(self.bytes.get(opt + 156..)?)? as usize);
+        let mut list = self.table(at)?.get(..size)?;
+        let mut out = BTreeMap::new();
+        while list.len() >= 8 {
+            let (page, n) = (u32_(list)?, u32_(&list[4..])? as usize);
+            for e in list.get(8..n)?.chunks_exact(2).map(|e| u16::from_le_bytes([e[0], e[1]])) {
+                let from = page + (e & 0xfff) as u32;
+                let s = self.data.iter().find(|s| from >= s.0 && from + 8 <= s.0 + s.1);
+                // Kind 10 is a full 64-bit address.
+                if let (10, Some(s)) = (e >> 12, s) {
+                    let b = self.bytes.get((s.2 + from - s.0) as usize..)?;
+                    let to = u32_(b)? as u64 | (u32_(&b[4..])? as u64) << 32;
+                    out.insert(from, to.wrapping_sub(base) as u32);
+                }
+            }
+            list = list.get(n.max(8)..)?;
+        }
+        Some(out)
+    }
+
+    /// Whether these bytes hold an address.
+    pub fn has_pointer(&self, at: u32, size: u32) -> bool {
+        self.pointers.range(at.saturating_sub(7)..at + size).next().is_some()
     }
 
     fn code(&self, rva: u32) -> Option<&[u8]> {
@@ -288,17 +322,23 @@ impl Exe {
         out.trim_end().into()
     }
 
-    /// Every function reachable through direct calls from the start of the program.
+    /// Every function reachable from the start of the program: by a direct call, or because its
+    /// address is taken or stored.
     pub fn functions(&self) -> Vec<u32> {
-        let mut found = BTreeSet::from([self.entry]);
-        let mut todo = vec![self.entry];
+        let stored = self.pointers.values().copied().filter(|p| self.code(*p).is_some());
+        let mut found: BTreeSet<u32> = stored.chain([self.entry]).collect();
+        let mut todo: Vec<u32> = found.iter().copied().collect();
         while let Some(f) = todo.pop() {
             for i in self.function(f, &[]).unwrap_or_default().values() {
-                if i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64 {
-                    let t = i.near_branch_target() as u32;
-                    if found.insert(t) {
-                        todo.push(t);
-                    }
+                let t = if i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64 {
+                    i.near_branch_target() as u32
+                } else if i.mnemonic() == Mnemonic::Lea && i.is_ip_rel_memory_operand() {
+                    i.ip_rel_memory_address() as u32
+                } else {
+                    continue;
+                };
+                if self.code(t).is_some() && found.insert(t) {
+                    todo.push(t);
                 }
             }
         }
