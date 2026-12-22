@@ -12,6 +12,8 @@ struct G {
     out: String,
     n: u32,
     loops: u32,
+    /// Decimal variables. Empty means: whole numbers only.
+    decimals: Vec<String>,
 }
 
 const TYPES: [&str; 9] = [
@@ -103,6 +105,85 @@ impl G {
             _ => format!("(-(unsigned int){})", self.atom(d)),
         }
     }
+    /// A decimal value. Only operations whose result is fixed to the last bit.
+    fn decimal(&mut self, d: u32) -> String {
+        let k = self.below(self.decimals.len() as u64) as usize;
+        if d == 0 {
+            return match self.below(4) {
+                0 => self.pick(&["0.5", "1.0f", "-3.25", "1e10", "0.1", "0.1f", "255.0"]).into(),
+                1 => format!("d[{} & 3]", self.var()),
+                _ => self.decimals[k].clone(),
+            };
+        }
+        let d = d - 1;
+        match self.below(12) {
+            0..=5 => {
+                let op = self.pick(&["+", "-", "*", "/"]);
+                format!("({} {op} {})", self.decimal(d), self.decimal(d))
+            }
+            6 => format!("(double)({})", self.expr(1)),
+            7 => format!("(float)({})", self.decimal(d)),
+            8 => format!("({} ? {} : {})", self.compare(d), self.decimal(d), self.decimal(d)),
+            9 => format!("{}({})", self.pick(&["sqrt", "fabs", "floor", "ceil", "sqrtf"]), self.decimal(d)),
+            10 => format!("(- {})", self.decimal(d)),
+            _ => format!("({} + {})", self.decimal(d), self.expr(1)),
+        }
+    }
+    fn compare(&mut self, d: u32) -> String {
+        let op = self.pick(&["<", "<=", ">", ">=", "==", "!="]);
+        let c = format!("({} {op} {})", self.decimal(d), self.decimal(d));
+        if self.below(3) == 0 {
+            format!("(!{c})")
+        } else {
+            c
+        }
+    }
+    fn decimal_stmt(&mut self, d: u32) {
+        let e = self.decimal(2);
+        let k = self.below(self.decimals.len() as u64) as usize;
+        let to = if self.below(3) == 0 { format!("d[{} & 3]", self.var()) } else { self.decimals[k].clone() };
+        match self.below(8) {
+            0..=2 => writeln!(self.out, "{to} = {e};").unwrap(),
+            3 => {
+                let op = self.pick(&["+=", "-=", "*=", "/="]);
+                writeln!(self.out, "{to} {op} {e};").unwrap();
+            }
+            4 => {
+                if let Some(t) = self.target() {
+                    writeln!(self.out, "y = {e};\n{t} = (int)(!(y > -1000) ? -1000 : y > 1000 ? 1000 : y);").unwrap();
+                }
+            }
+            5 => {
+                if let Some(t) = self.target() {
+                    let (a, b) = (self.compare(1), self.compare(1));
+                    writeln!(self.out, "{t} = {a} && {b};").unwrap();
+                }
+            }
+            _ => {
+                let c = self.compare(1);
+                writeln!(self.out, "if ({c}) {{").unwrap();
+                self.block(1, d.saturating_sub(1));
+                self.out += "}\n";
+            }
+        }
+    }
+    /// A `switch` whose cases may run into the next one.
+    fn falling(&mut self) {
+        let e = self.expr(1);
+        writeln!(self.out, "switch (({e}) & 7) {{").unwrap();
+        for c in ["case 0:", "case 3:\ncase 5:", "default:", "case 6:"] {
+            writeln!(self.out, "{c} {{").unwrap();
+            self.block(1, 0);
+            if self.below(3) == 0 {
+                let c = self.expr(1);
+                writeln!(self.out, "if ({c}) break;").unwrap();
+                self.block(1, 0);
+            }
+            let end = if self.below(2) == 0 { "break;\n}\n" } else { "}\n" };
+            self.out += end;
+        }
+        self.out += "}\n";
+    }
     fn atom(&mut self, d: u32) -> String {
         format!("({})", self.expr(d))
     }
@@ -125,6 +206,13 @@ impl G {
         self.vars.truncate(scope);
     }
     fn stmt(&mut self, d: u32) {
+        if !self.decimals.is_empty() {
+            match self.below(8) {
+                0..=2 => return self.decimal_stmt(d),
+                3 if d > 0 => return self.falling(),
+                _ => {}
+            }
+        }
         let e = self.expr(2);
         match self.below(if d == 0 { 8 } else { 14 }) {
             0 | 1 => {
@@ -207,6 +295,9 @@ impl G {
 
 fn write_all(n: u64, seed: u64, small: bool, front: &str) -> String {
     let mut src = String::from("/* Random functions written by `reforge fuzz`. */\n");
+    if !small {
+        src += "#include <math.h>\nunsigned int g0 = 7;\nshort g1;\n\n";
+    }
     for k in 0..n {
         let mut g = G {
             r: (seed * 1_000_003 + k + 1).wrapping_mul(0x9E3779B97F4A7C15) | 1,
@@ -214,7 +305,16 @@ fn write_all(n: u64, seed: u64, small: bool, front: &str) -> String {
             out: String::new(),
             n: 0,
             loops: 0,
+            decimals: vec![],
         };
+        // Every second function also has decimals, every fourth uses global variables.
+        let rich = !small && k % 2 == 1;
+        if rich {
+            g.decimals = ["x", "y"].map(String::from).into();
+        }
+        if !small && k % 4 == 3 {
+            g.vars.extend([("g0".to_string(), "unsigned int", true), ("g1".to_string(), "short", true)]);
+        }
         let types: Vec<&str> = (0..3).map(|_| g.pick(&TYPES)).collect();
         for (i, t) in types.iter().enumerate() {
             g.vars.push((format!("p{i}"), t, i > 0));
@@ -223,9 +323,14 @@ fn write_all(n: u64, seed: u64, small: bool, front: &str) -> String {
         let count = if small { 1 + g.below(3) } else { 3 + g.below(6) };
         g.block(count, if small { 1 } else { 2 });
         let e = g.expr(if small { 1 } else { 3 });
+        let (more, words) = if rich { (", double x, float y, float *d", " d[4]") } else { ("", "") };
+        let (ret, e) = match k % 6 {
+            1 if rich => ("double", g.decimal(2)),
+            _ => (ret, e),
+        };
         write!(
             src,
-            "/* reforge: a[8] */\n{front}{ret} f{k}({} p0, {} p1, {} p2, unsigned int *a)\n{{\n{}return {e};\n}}\n\n",
+            "/* reforge: a[8]{words} */\n{front}{ret} f{k}({} p0, {} p1, {} p2, unsigned int *a{more})\n{{\n{}return {e};\n}}\n\n",
             types[0], types[1], types[2], g.out
         )
         .unwrap();

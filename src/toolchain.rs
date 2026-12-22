@@ -47,7 +47,10 @@ impl Tools {
         if out.status.success() {
             Ok(())
         } else {
-            Err(format!("clang {}:\n{}", args.join(" "), String::from_utf8_lossy(&out.stderr)))
+            // The linker writes its errors to the normal output.
+            let said = String::from_utf8_lossy(&out.stdout);
+            let linker: String = said.lines().filter(|l| l.contains(" error ")).map(|l| format!("{l}\n")).collect();
+            Err(format!("clang {}:\n{linker}{}", args.join(" "), String::from_utf8_lossy(&out.stderr)))
         }
     }
 

@@ -134,7 +134,16 @@ pub fn build_c(
                 let (unit, stem) = (&unit, stem);
                 s.spawn(move || {
                     let dll = format!("{stem}_{k}.dll");
-                    let mut a = vec!["-w", "-std=c11", "-fms-runtime-lib=dll", "-shared"];
+                    let mut a = vec![
+                        "-w",
+                        "-std=c11",
+                        "-fms-runtime-lib=dll",
+                        "-shared",
+                        "-Xlinker",
+                        "/nodefaultlib:libcmt",
+                        "-Xlinker",
+                        "/defaultlib:ucrt",
+                    ];
                     a.extend(flags);
                     a.extend([unit.as_str(), "rf_rt.o", "-o", dll.as_str()]);
                     t.clang(dir, &a)?;
