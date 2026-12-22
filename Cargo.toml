@@ -1,0 +1,17 @@
+[package]
+name = "tajdid"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Renews old C: translates it to safe Rust, recovers it from an exe, and tests that the new code behaves like the old code"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = false

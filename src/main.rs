@@ -1,0 +1,287 @@
+//! Tajdid: old code in, new code out, and a test that the two behave alike.
+
+mod cast;
+mod cfront;
+mod check;
+mod contract;
+mod emit_c;
+mod engine;
+mod fuzz;
+mod lift;
+mod plan;
+mod report;
+mod rir;
+mod toolchain;
+mod translate;
+
+use check::{FileReport, Options, Verdict};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use toolchain::Tools;
+
+const HELP: &str = "\
+Tajdid - renews old C code and tests that the new code behaves the same
+
+  tajdid translate FILE.c [-o OUT.rs]     write Rust, without testing it
+  tajdid check FILE.c... [--rust MINE.rs] translate, test, print the results
+  tajdid build FILE.c -o OUT.exe          make a small exe without symbols, to recover from
+  tajdid recover FILE.exe [--about NOTES] recover C from a small exe of your own, and test it
+  tajdid report FILE...                   check .c files, recover .exe files, write one HTML page
+  tajdid plant FILE...                    plant mistakes and see if the tester finds them
+  tajdid fuzz N [--exe O1]                write N random C functions and check them; with --exe,
+                                          compile them to an exe first and recover them from it
+
+Options:
+  --cases N     inputs per function (default 20000)
+  --seconds S   time limit per function (default 1.5)
+  --seed N      start of the random numbers (default 1)
+  --out DIR     where builds and reports go (default out)
+";
+
+struct Args {
+    files: Vec<PathBuf>,
+    opt: Options,
+    rust: Option<PathBuf>,
+    target: Option<PathBuf>,
+    about: Option<PathBuf>,
+    exe: Option<String>,
+}
+
+fn args(v: &[String]) -> Result<Args, String> {
+    let mut a = Args {
+        files: vec![],
+        opt: Options { cases: 20000, millis: 1500, seed: 1, out: "out".into() },
+        rust: None,
+        target: None,
+        about: None,
+        exe: None,
+    };
+    let mut it = v.iter();
+    while let Some(x) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("{x} needs a value"));
+        let bad = |_| format!("{x} needs a number");
+        match x.as_str() {
+            "--cases" => a.opt.cases = val()?.parse().map_err(bad)?,
+            "--seconds" => {
+                a.opt.millis = (val()?.parse::<f64>().map_err(|_| format!("{x} needs a number"))? * 1000.0) as u64
+            }
+            "--seed" => a.opt.seed = val()?.parse().map_err(bad)?,
+            "--out" => a.opt.out = val()?.into(),
+            "--rust" => a.rust = Some(val()?.into()),
+            "--exe" => a.exe = Some(val()?.replace("O", "-O")),
+            "--about" => a.about = Some(val()?.into()),
+            "-o" => a.target = Some(val()?.into()),
+            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
+            f => a.files.push(f.into()),
+        }
+    }
+    if a.files.is_empty() {
+        return Err("which file?".into());
+    }
+    Ok(a)
+}
+
+pub fn print_report(r: &FileReport) {
+    println!("\n{}  ({:.1} s)", r.title, r.seconds);
+    for f in &r.functions {
+        let o = f.outcome.clone().unwrap_or_default();
+        let tier = if f.is_unsafe { " [unsafe]" } else { "" };
+        match f.verdict {
+            Verdict::Matches => {
+                println!(
+                    "  matches    {}{tier}: {} inputs, {} of {} branches",
+                    f.name, o.agreed, o.branches_hit, o.branches
+                )
+            }
+            Verdict::Differs => {
+                let d = o.differs.as_ref().unwrap();
+                println!(
+                    "  DIFFERS    {}{tier}\n               {}\n               old {}\n               new {}",
+                    f.name, d.input, d.old, d.new
+                );
+            }
+            Verdict::Unchecked => println!("  unchecked  {}{tier}: {}", f.name, f.reason.as_deref().unwrap_or("")),
+        }
+        for u in &o.undefined {
+            let new = match (u.stopped, u.returned) {
+                (0, 0) => String::new(),
+                (s, 0) => format!("; the new code stopped on all {s} it was given: {}", u.message),
+                (s, q) => format!("; of those given to the new code, it stopped on {s} and answered {q}"),
+            };
+            println!("               old is undefined: {} [{}] x{}{new}", u.what, u.input, u.count);
+        }
+        if o.leaks > 0 {
+            println!("               old loses memory on {} inputs [{}]", o.leaks, o.leak_input);
+        }
+    }
+}
+
+/// The numbers for a README: results, and how much of the Rust is still `unsafe`.
+fn print_totals(all: &[FileReport]) {
+    for lang in ["Rust", "C"] {
+        let f: Vec<_> = all.iter().filter(|r| r.new_language == lang).flat_map(|r| &r.functions).collect();
+        if f.is_empty() {
+            continue;
+        }
+        let of = |v: Verdict| f.iter().filter(|f| f.verdict == v).count();
+        let inputs: u64 = f.iter().filter_map(|f| Some(f.outcome.as_ref()?.agreed as u64)).sum();
+        println!(
+            "\nTo {lang}: {} functions, {} match on the tested inputs, {} differ, {} could not be checked; {inputs} inputs compared",
+            f.len(),
+            of(Verdict::Matches),
+            of(Verdict::Differs),
+            of(Verdict::Unchecked)
+        );
+        if lang == "Rust" {
+            let lines = |only: bool| -> usize {
+                f.iter()
+                    .filter(|f| f.is_unsafe || !only)
+                    .filter_map(|f| f.new.as_ref())
+                    .map(|n| n.lines().count())
+                    .sum()
+            };
+            let made = f.iter().filter(|f| f.new.is_some()).count();
+            let bad = f.iter().filter(|f| f.new.is_some() && f.is_unsafe).count();
+            println!("  unsafe: {bad} of {made} translated functions, {} of {} lines", lines(true), lines(false));
+        }
+    }
+}
+
+fn run(v: &[String]) -> Result<bool, String> {
+    let Some(cmd) = v.first() else {
+        print!("{HELP}");
+        return Ok(true);
+    };
+    if cmd == "worker" {
+        engine::worker(&v[1], &v[2]);
+        return Ok(true);
+    }
+    if ["help", "-h", "--help"].contains(&cmd.as_str()) {
+        print!("{HELP}");
+        return Ok(true);
+    }
+    let a = args(&v[1..])?;
+    let t = Tools::find()?;
+    let mut fine = true;
+    match cmd.as_str() {
+        "translate" => {
+            let p = cfront::read(&t, &a.files[0])?;
+            let o = translate::translate(&p);
+            std::fs::create_dir_all(&a.opt.out).map_err(|e| e.to_string())?;
+            let text = check::rust_file(&t, &a.opt.out, "translated", &o);
+            match &a.target {
+                Some(f) => std::fs::write(f, text).map_err(|e| e.to_string())?,
+                None => print!("{text}"),
+            }
+            for r in &o.refused {
+                eprintln!("refused: {} (line {}): {}", r.name, r.refusal.line, r.refusal.why);
+            }
+        }
+        "check" => {
+            let given = a.rust.as_ref().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
+            for f in &a.files {
+                let p = cfront::read(&t, f)?;
+                let r = check::check(&t, f, &p, given.as_deref(), &a.opt)?;
+                print_report(&r);
+                fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
+            }
+        }
+        "recover" => {
+            let about = notes(&a)?;
+            for f in &a.files {
+                let (r, file) = check::recover(&t, f, &about, &a.opt)?;
+                print_report(&r);
+                println!("  recovered C: {}", file.display());
+                fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
+            }
+        }
+        "build" => {
+            let to = a.target.clone().ok_or("build needs -o OUT.exe")?;
+            let abs =
+                |p: &Path| std::path::absolute(p).map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string());
+            if let Some(d) = to.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            let level = a.exe.as_deref().unwrap_or("-O1");
+            t.exe(Path::new("."), &abs(&a.files[0])?, &abs(&to)?, level)?;
+        }
+        "report" => {
+            let about = notes(&a)?;
+            let mut all = vec![];
+            for f in &a.files {
+                let r = if f.extension().is_some_and(|e| e == "exe") {
+                    check::recover(&t, f, &about, &a.opt)?.0
+                } else {
+                    check::check(&t, f, &cfront::read(&t, f)?, None, &a.opt)?
+                };
+                print_report(&r);
+                fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
+                all.push(r);
+            }
+            print_totals(&all);
+            let page = a.target.clone().unwrap_or(a.opt.out.join("report.html"));
+            std::fs::write(&page, report::html(&all)).map_err(|e| e.to_string())?;
+            println!("  report: {}", page.display());
+        }
+        "plant" => {
+            for f in &a.files {
+                plant(&t, f, &notes(&a)?, &a.opt)?;
+            }
+        }
+        "fuzz" => {
+            for f in &a.files {
+                let n: u64 = f.to_string_lossy().parse().map_err(|_| "fuzz needs a number of functions")?;
+                fine &= match &a.exe {
+                    Some(level) => fuzz::fuzz_exe(&t, n, level, &a.opt)?,
+                    None => fuzz::fuzz(&t, n, &a.opt)?,
+                };
+            }
+        }
+        _ => return Err(format!("unknown command {cmd}\n\n{HELP}")),
+    }
+    Ok(fine)
+}
+
+/// Lines such as `f_1000: a1[a2]`, telling what the arguments of a function are.
+fn notes(a: &Args) -> Result<BTreeMap<String, String>, String> {
+    let text = a.about.as_ref().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
+    let line = |l: &str| l.split_once(": ").map(|(a, b)| (a.trim().to_string(), b.trim().to_string()));
+    Ok(text.unwrap_or_default().lines().filter_map(line).collect())
+}
+
+fn plant(t: &Tools, f: &Path, about: &BTreeMap<String, String>, opt: &Options) -> Result<(), String> {
+    let r = if f.extension().is_some_and(|e| e == "exe") {
+        check::plant_exe(t, f, about, opt)?
+    } else {
+        check::plant(t, f, &cfront::read(t, f)?, opt)?
+    };
+    let n = |k: &str| r.iter().filter(|m| m.result == k).count();
+    println!(
+        "\n{}: {} mistakes planted, {} caught, {} survived ({} more never became a program)",
+        f.display(),
+        r.len() - n("rustc") - n("refused"),
+        n("caught"),
+        n("survived"),
+        n("rustc") + n("refused")
+    );
+    for m in r.iter().filter(|m| m.result == "survived") {
+        println!("  survived: {} - {} ({})", m.function, m.mistake, m.how);
+    }
+    std::fs::write(
+        opt.out.join(format!("{}-planted.json", f.file_stem().unwrap().to_string_lossy())),
+        serde_json::to_string_pretty(&r).unwrap(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn main() {
+    let v: Vec<String> = std::env::args().skip(1).collect();
+    match run(&v) {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(e) => {
+            eprintln!("tajdid: {e}");
+            std::process::exit(2);
+        }
+    }
+}

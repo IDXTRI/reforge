@@ -1,0 +1,875 @@
+//! Old C against new Rust: build both, run the tester, collect one result per function.
+
+use crate::cast::*;
+use crate::contract::{self, Param};
+use crate::engine::{self, Job, New, Old, Outcome};
+use crate::plan;
+use crate::rir::{RFn, RT};
+use crate::toolchain::Tools;
+use crate::translate::{self, Output};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Matches,
+    Differs,
+    Unchecked,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FnReport {
+    pub name: String,
+    pub line: u32,
+    pub old: String,
+    pub new: Option<String>,
+    pub verdict: Verdict,
+    /// Why it could not be checked.
+    pub reason: Option<String>,
+    /// `refused`, `rustc`, `contract`, `undefined` or `tester`: who said no.
+    pub stage: Option<String>,
+    pub is_unsafe: bool,
+    pub unsafe_why: Option<String>,
+    pub assumes: Vec<String>,
+    pub outcome: Option<Outcome>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileReport {
+    pub title: String,
+    pub kind: String,
+    pub old_language: String,
+    pub new_language: String,
+    pub functions: Vec<FnReport>,
+    pub seconds: f64,
+}
+
+#[derive(Clone)]
+pub struct Options {
+    pub cases: u32,
+    pub millis: u64,
+    pub seed: u64,
+    pub out: PathBuf,
+}
+
+const LINT: &str = "#![allow(dead_code, unused, non_snake_case, static_mut_refs, arithmetic_overflow, unconditional_panic, unconditional_recursion, overflowing_literals)]\n";
+
+pub fn slashes(p: &Path) -> String {
+    p.to_string_lossy().replace("\\\\?\\", "").replace('\\', "/")
+}
+
+/// Builds the runtime once per output folder.
+fn runtime(t: &Tools, dir: &Path) -> Result<(), String> {
+    std::fs::write(dir.join("tj_rt.c"), include_str!("../rt/tj_rt.c")).map_err(|e| e.to_string())?;
+    t.clang(dir, &["-O1", "-w", "-c", "tj_rt.c", "-o", "tj_rt.o"])
+}
+
+/// The three builds of one C file. `names` become the entries of the call table.
+pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String]) -> Result<[String; 3], String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let table: Vec<String> = names.iter().map(|n| format!("(void *){n}")).collect();
+    let unit = format!(
+        "#define malloc tj_malloc\n#define calloc tj_calloc\n#define free tj_free\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n\
+         __declspec(dllexport) void **tj_table(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n",
+        slashes(source),
+        table.join(", ")
+    );
+    // The same C, runtime and flags give the same builds, so keep them.
+    let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
+    let key = format!(
+        "{}\n{unit}\n{text}\n{}\n{}",
+        t.clang.display(),
+        include_str!("../rt/tj_rt.c"),
+        include_str!("check.rs")
+    );
+    let dlls = ["checked", "plain", "fast"].map(|k| dir.join(format!("{stem}_{k}.dll")));
+    let key_file = dir.join(format!("{stem}_builds.key"));
+    if std::fs::read_to_string(&key_file).is_ok_and(|k| k == key) && dlls.iter().all(|d| d.is_file()) {
+        return Ok(dlls.map(|d| slashes(&d)));
+    }
+    std::fs::remove_file(&key_file).ok();
+    std::fs::write(dir.join(format!("{stem}_unit.c")), unit).map_err(|e| e.to_string())?;
+    runtime(t, dir)?;
+    let unit = format!("{stem}_unit.c");
+    let cover = "-fsanitize-coverage=trace-pc-guard,pc-table";
+    let kinds: [(&str, Vec<&str>); 3] = [
+        (
+            "checked",
+            vec!["-O1", "-fsanitize=undefined", "-fsanitize-trap=undefined", cover, "-ftrivial-auto-var-init=pattern"],
+        ),
+        ("plain", vec!["-O0", cover, "-ftrivial-auto-var-init=zero"]),
+        ("fast", vec!["-O2"]),
+    ];
+    let results: Vec<Result<String, String>> = std::thread::scope(|s| {
+        let hs: Vec<_> = kinds
+            .iter()
+            .map(|(k, flags)| {
+                let (unit, stem) = (&unit, stem);
+                s.spawn(move || {
+                    let dll = format!("{stem}_{k}.dll");
+                    let mut a = vec!["-w", "-std=c11", "-shared"];
+                    a.extend(flags);
+                    a.extend([unit.as_str(), "tj_rt.o", "-o", dll.as_str()]);
+                    t.clang(dir, &a)?;
+                    Ok(slashes(&dir.join(&dll)))
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut it = results.into_iter();
+    let built = [it.next().unwrap()?, it.next().unwrap()?, it.next().unwrap()?];
+    std::fs::write(&key_file, key).map_err(|e| e.to_string())?;
+    Ok(built)
+}
+
+/// Rust glue that turns raw test arguments into slices and references, and panics into text.
+fn wrapper(f: &RFn, path: &str, symbol: &str) -> String {
+    let mut args = vec![];
+    for (i, p) in f.params.iter().enumerate() {
+        fn one(t: &RT, i: usize) -> String {
+            match t {
+                RT::Int(k) => format!("a({i}) as {}", k.rust()),
+                RT::Bool => format!("a({i}) & 1 != 0"),
+                RT::Slice(e, m) => {
+                    let m = if *m { "_mut" } else { "" };
+                    format!("std::slice::from_raw_parts{m}(a({i}) as *mut {}, l({i}))", ty(e))
+                }
+                RT::Ref(e, m) => format!("&{}*(a({i}) as *mut {})", if *m { "mut " } else { "" }, ty(e)),
+                RT::Raw(e) => format!("a({i}) as *mut {}", ty(e)),
+                RT::Opt(t) => format!("if a({i}) == 0 {{ None }} else {{ Some({}) }}", one(t, i)),
+                _ => "unreachable!()".into(),
+            }
+        }
+        args.push(one(&p.ty, i));
+    }
+    fn ty(t: &RT) -> String {
+        match t {
+            RT::Struct(s) => format!("new::{s}"),
+            RT::Array(t, n) => format!("[{}; {n}]", ty(t)),
+            t => t.show(),
+        }
+    }
+    let call = format!("{path}::{}({})", f.name, args.join(", "));
+    let body = if f.ret == RT::Unit { format!("{call}; 0") } else { format!("({call}) as u64") };
+    format!(
+        "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}(a: *const u64, l: *const usize, r: *mut u64, m: *mut u8, n: usize) -> usize {{\n    \
+         let a = |i: usize| *a.add(i);\n    let l = |i: usize| *l.add(i);\n    run(r, m, n, || {{ {body} }})\n}}\n\n"
+    )
+}
+
+const GLUE: &str = r#"
+static mut SAID: String = String::new();
+static ONCE: std::sync::Once = std::sync::Once::new();
+
+unsafe fn run(r: *mut u64, m: *mut u8, n: usize, f: impl FnOnce() -> u64) -> usize {
+    ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|i| {
+            let s = i.payload().downcast_ref::<&str>().map(|s| s.to_string());
+            let s = s.or_else(|| i.payload().downcast_ref::<String>().cloned());
+            unsafe { SAID = s.unwrap_or_else(|| "it panicked".into()) };
+        }))
+    });
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => {
+            *r = v;
+            0
+        }
+        Err(_) => {
+            let k = SAID.len().min(n);
+            std::ptr::copy_nonoverlapping(SAID.as_ptr(), m, k);
+            k
+        }
+    }
+}
+
+"#;
+
+/// One function that rustc would not accept, and why.
+pub struct Rejected {
+    pub code: String,
+    pub message: String,
+}
+
+/// Compiles the wrappers; functions rustc rejects are dropped and the rest tried again.
+/// `text` makes the module's source from the names that are still in.
+fn build_rust(
+    t: &Tools,
+    dir: &Path,
+    stem: &str,
+    all: &[(String, &RFn, Vec<String>)],
+    text: &dyn Fn(&HashSet<String>) -> String,
+) -> Result<(String, BTreeMap<String, Rejected>), String> {
+    let mut out_names: HashSet<String> = HashSet::new();
+    let mut rejected = BTreeMap::new();
+    let (module, harness, dll) = (format!("{stem}_new.rs"), format!("{stem}_harness.rs"), format!("{stem}_new.dll"));
+    for _ in 0..12 {
+        let src = text(&out_names);
+        std::fs::write(dir.join(&module), &src).map_err(|e| e.to_string())?;
+        let mut h = format!("{LINT}#[path = \"{module}\"]\nmod new;\n{GLUE}");
+        for (n, f, _) in all.iter().filter(|a| !out_names.contains(&a.0)) {
+            h += &wrapper(f, "new", &format!("tj_new_{n}"));
+        }
+        std::fs::write(dir.join(&harness), h).map_err(|e| e.to_string())?;
+        let r = t.rustc(
+            dir,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "opt-level=1",
+                "-C",
+                "overflow-checks=on",
+                "-C",
+                "debug-assertions=off",
+                "-o",
+                &dll,
+                &harness,
+            ],
+        );
+        let Err(log) = r else { return Ok((slashes(&dir.join(&dll)), rejected)) };
+        let before = rejected.len();
+        let lines: Vec<&str> = src.lines().collect();
+        for m in log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            if m["level"] != "error" {
+                continue;
+            }
+            for s in m["spans"].as_array().into_iter().flatten().filter(|s| s["is_primary"] == true) {
+                let at = s["line_start"].as_u64().unwrap_or(1) as usize;
+                if !s["file_name"].as_str().unwrap_or("").ends_with(&module) {
+                    continue;
+                }
+                let owner = lines[..at.min(lines.len())].iter().rev().find_map(|l| fn_name(l));
+                if let Some(n) = owner {
+                    rejected.entry(n).or_insert(Rejected {
+                        code: m["code"]["code"].as_str().unwrap_or("").into(),
+                        message: m["message"].as_str().unwrap_or("").into(),
+                    });
+                }
+            }
+        }
+        if rejected.len() == before {
+            return Err(format!("rustc failed on the test build:\n{log}"));
+        }
+        out_names = rejected.keys().cloned().collect();
+        // Whoever calls a rejected function cannot run either.
+        loop {
+            let more: Vec<(String, String)> = all
+                .iter()
+                .filter(|a| !out_names.contains(&a.0))
+                .filter_map(|a| Some((a.0.clone(), a.2.iter().find(|c| out_names.contains(*c))?.clone())))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            for (n, c) in more {
+                out_names.insert(n.clone());
+                rejected.insert(
+                    n,
+                    Rejected { code: String::new(), message: format!("it calls `{c}`, which rustc rejects") },
+                );
+            }
+        }
+    }
+    Err("rustc kept finding new errors".into())
+}
+
+fn fn_name(line: &str) -> Option<String> {
+    let l = line.strip_prefix("pub ")?;
+    let l = l.strip_prefix("unsafe ").unwrap_or(l).strip_prefix("fn ")?;
+    Some(l.split('(').next()?.to_string())
+}
+
+/// The formatted text of each function in a Rust file.
+pub fn split_rust(src: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let mut cur: Option<(String, String)> = None;
+    for l in src.lines() {
+        if let Some(n) = fn_name(l) {
+            cur = Some((n, String::new()));
+        }
+        if let Some((n, t)) = &mut cur {
+            t.push_str(l);
+            t.push('\n');
+            if l == "}" || (t.lines().count() == 1 && l.ends_with('}')) {
+                m.insert(n.clone(), t.trim_end().to_string());
+                cur = None;
+            }
+        }
+    }
+    m
+}
+
+pub fn format_rust(t: &Tools, dir: &Path, name: &str, src: &str) -> String {
+    let p = dir.join(name);
+    if std::fs::write(&p, src).is_err() {
+        return src.into();
+    }
+    let fmt = t.rustc.with_file_name("rustfmt.exe");
+    let ok =
+        std::process::Command::new(fmt).args(["--edition", "2021"]).arg(&p).output().is_ok_and(|o| o.status.success());
+    let text = std::fs::read_to_string(&p).unwrap_or_default().replace("\r\n", "\n");
+    if ok {
+        text
+    } else {
+        src.into()
+    }
+}
+
+/// The whole translation as one readable Rust file.
+pub fn rust_file(t: &Tools, dir: &Path, stem: &str, o: &Output) -> String {
+    let mut s = o.prelude.clone();
+    for d in &o.done {
+        s += &d.rust.print();
+        s.push('\n');
+    }
+    format_rust(t, dir, &format!("{stem}.rs"), &s)
+}
+
+/// Numbers written in a function and everything it calls.
+pub fn hints(p: &Program, f: &Function) -> Vec<i128> {
+    let mut v: Vec<i128> = vec![];
+    let mut todo = vec![f.name.clone()];
+    let mut done = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !done.insert(n.clone()) {
+            continue;
+        }
+        let Some(f) = p.functions.iter().find(|f| f.name == n) else { continue };
+        plan::walk_fn(f, &mut |e| v.extend(translate::const_of(e)));
+        f.body.iter().for_each(|s| {
+            walk_stmts(s, &mut |s| {
+                if let Sk::Switch(_, c) = &s.k {
+                    v.extend(c.iter().flat_map(|c| &c.labels).filter_map(translate::const_of))
+                }
+            })
+        });
+        todo.extend(translate::callees(f));
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub fn contract_for(p: &Program, o: &Output, f: &Function) -> Result<Vec<Param>, String> {
+    let words = contract::comment_above(&p.source, f.line).unwrap_or_default();
+    let ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
+    let ids: Vec<DeclId> = f.params.iter().map(|p| p.id).collect();
+    contract::params(&ps, &ids, o.plans.get(&f.name), &words, &p.structs)
+}
+
+/// The numbers written in a piece of new code. A mistake may hide behind a number that
+/// the old code never mentions.
+fn numbers(text: &str) -> Vec<i128> {
+    let mut v = vec![];
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    for w in text.split(|c| !word(c)).filter(|w| w.starts_with(|c: char| c.is_ascii_digit())) {
+        let w = w.replace('_', "").to_lowercase();
+        let (digits, base) = match w.get(..2) {
+            Some("0x") => (&w[2..], 16),
+            Some("0b") => (&w[2..], 2),
+            _ => (&w[..], 10),
+        };
+        let end = digits.find(|c: char| !c.is_digit(base)).unwrap_or(digits.len());
+        v.extend(i128::from_str_radix(&digits[..end], base).ok().filter(|n| *n <= u64::MAX as i128));
+    }
+    // `b'x'` and `'x'`
+    v.extend(text.split('\'').skip(1).step_by(2).filter(|c| c.len() == 1).map(|c| c.as_bytes()[0] as i128));
+    let minus: Vec<i128> = v.iter().map(|n| -n).collect();
+    v.extend(minus);
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Adds them to a job, unless the old code already has them.
+fn also(j: &mut Job, text: &str) {
+    let more: Vec<i128> = numbers(text).into_iter().filter(|n| !j.hints.contains(n)).collect();
+    j.hints.extend(more);
+}
+
+fn job(
+    p: &Program,
+    f: &Function,
+    params: Vec<Param>,
+    dlls: &[String; 3],
+    index: usize,
+    new: New,
+    opt: &Options,
+) -> Job {
+    Job {
+        old: Old::Builds { checked: dlls[0].clone(), plain: dlls[1].clone(), fast: dlls[2].clone(), index },
+        new,
+        params,
+        ret: f.ret.clone(),
+        hints: hints(p, f),
+        seed: opt.seed,
+        cases: opt.cases,
+        millis: opt.millis,
+        patience: 2000,
+        stop_at_first: false,
+        defined_only: false,
+    }
+}
+
+/// Translates (or takes `given` Rust), builds, tests. The main road through the tool.
+pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &Options) -> Result<FileReport, String> {
+    let clock = std::time::Instant::now();
+    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+    let dir = opt.out.join(&stem);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = std::path::absolute(&dir).map_err(|e| e.to_string())?;
+    let o = translate::translate(prog);
+    let ours = rust_file(t, &dir, &stem, &o);
+    let shown = given.unwrap_or(&ours);
+    let texts = split_rust(shown);
+    let names: Vec<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
+    let source = std::path::absolute(path).map_err(|e| e.to_string())?;
+
+    let all: Vec<(String, &RFn, Vec<String>)> = o
+        .done
+        .iter()
+        .filter(|d| texts.contains_key(&d.rust.name))
+        .map(|d| {
+            let f = prog.functions.iter().find(|f| f.name == d.name).unwrap();
+            (d.name.clone(), &d.rust, translate::callees(f))
+        })
+        .collect();
+    let head: String = shown.lines().take_while(|l| fn_name(l).is_none()).map(|l| format!("{l}\n")).collect();
+    let text = |without: &HashSet<String>| {
+        let mut s = head.clone();
+        for (n, t) in &texts {
+            if !without.contains(n) {
+                s += t;
+                s += "\n\n";
+            }
+        }
+        s
+    };
+    let (dlls, rust) = std::thread::scope(|s| {
+        let c =
+            s.spawn(
+                || if names.is_empty() { Ok(Default::default()) } else { build_c(t, &dir, &stem, &source, &names) },
+            );
+        let r =
+            if all.is_empty() { Ok((String::new(), BTreeMap::new())) } else { build_rust(t, &dir, &stem, &all, &text) };
+        (c.join().unwrap(), r)
+    });
+    let (dlls, (dll, rejected)) = (dlls?, rust?);
+
+    let mut jobs = vec![];
+    let mut owners = vec![];
+    let mut out: Vec<FnReport> = vec![];
+    for f in &prog.functions {
+        let raw = o.plans.get(&f.name).and_then(|p| p.raw.clone());
+        let refused = o.refused.iter().find(|r| r.name == f.name);
+        let mut r = FnReport {
+            name: f.name.clone(),
+            line: f.line,
+            old: f.text.clone(),
+            new: if refused.is_some() { None } else { texts.get(&translate::safe_name(&f.name)).cloned() },
+            verdict: Verdict::Unchecked,
+            reason: None,
+            stage: None,
+            is_unsafe: refused.is_none() && raw.is_some(),
+            unsafe_why: raw.filter(|_| refused.is_none()).map(|r| format!("{} (line {})", r.why, r.line)),
+            assumes: vec![],
+            outcome: None,
+        };
+        let mut stop = |stage: &str, why: String| {
+            r.stage = Some(stage.into());
+            r.reason = Some(why);
+        };
+        let params = contract_for(prog, &o, f);
+        let mut new = New::None;
+        if let Some(x) = refused {
+            stop("refused", format!("line {}: {}", x.refusal.line, x.refusal.why));
+        } else if let Some(x) = rejected.get(&f.name) {
+            let code = if x.code.is_empty() { String::new() } else { format!(" ({})", x.code) };
+            stop("rustc", format!("rustc rejects it: {}{code}", x.message));
+        } else if r.new.is_none() {
+            stop("refused", "there is no new version of it".into());
+        } else {
+            new = New::Rust { dll: dll.clone(), symbol: format!("tj_new_{}", f.name) };
+        }
+        match params {
+            Err(e) if refused.is_none() && r.reason.is_none() => {
+                r.stage = Some("contract".into());
+                r.reason = Some(e);
+            }
+            Err(_) => {}
+            // A refused function is not run; one rustc rejects is, to see what the C does.
+            Ok(ps) if refused.is_none() => {
+                r.assumes = contract::explain(&ps);
+                let ix = names.iter().position(|n| n == &f.name).unwrap();
+                let mut j = job(prog, f, ps, &dlls, ix, new, opt);
+                also(&mut j, r.new.as_deref().unwrap_or(""));
+                jobs.push(j);
+                owners.push(out.len());
+            }
+            Ok(_) => {}
+        }
+        out.push(r);
+    }
+    for (i, oc) in owners.into_iter().zip(engine::run_all(&jobs, &dir)) {
+        judge(&mut out[i], oc);
+    }
+    for x in &prog.refused {
+        out.push(FnReport {
+            name: x.name.clone(),
+            line: x.line,
+            old: x.text.clone(),
+            new: None,
+            verdict: Verdict::Unchecked,
+            reason: Some(format!("line {}: {}", x.refusal.line, x.refusal.why)),
+            stage: Some("refused".into()),
+            is_unsafe: false,
+            unsafe_why: None,
+            assumes: vec![],
+            outcome: None,
+        });
+    }
+    out.sort_by_key(|r| r.line);
+    Ok(FileReport {
+        title: path.file_name().unwrap().to_string_lossy().into(),
+        kind: "translate".into(),
+        old_language: "C".into(),
+        new_language: "Rust".into(),
+        functions: out,
+        seconds: clock.elapsed().as_secs_f64(),
+    })
+}
+
+pub fn judge(r: &mut FnReport, o: Outcome) {
+    if r.reason.is_none() {
+        if o.differs.is_some() {
+            r.verdict = Verdict::Differs;
+        } else if let Some(e) = &o.error {
+            r.stage = Some("tester".into());
+            r.reason = Some(e.clone());
+        } else if o.agreed == 0 {
+            r.stage = Some("undefined".into());
+            r.reason = Some("the old code has undefined behaviour on every input that was tried".into());
+        } else {
+            r.verdict = Verdict::Matches;
+        }
+    }
+    r.outcome = Some(o);
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Planted {
+    pub function: String,
+    pub mistake: String,
+    /// `caught`, `survived` or `rustc` (it does not compile).
+    pub result: String,
+    pub how: String,
+}
+
+/// Plants one mistake at a time in our own translation and asks the tester to find it.
+pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Vec<Planted>, String> {
+    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+    let dir = std::path::absolute(opt.out.join(&stem)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let base = check(t, path, prog, None, opt)?;
+    let good: HashSet<&str> =
+        base.functions.iter().filter(|f| f.verdict == Verdict::Matches).map(|f| f.name.as_str()).collect();
+    let o = translate::translate(prog);
+    let mut all: Vec<(String, String, RFn)> = vec![];
+    for d in o.done.iter().filter(|d| good.contains(d.name.as_str())) {
+        for (what, f) in crate::rir::mutants(&d.rust) {
+            all.push((d.name.clone(), what, f));
+        }
+    }
+    // Every mutant lives in its own module next to the correct versions of the other functions.
+    let mut out: Vec<Planted> = all
+        .iter()
+        .map(|m| Planted { function: m.0.clone(), mistake: m.1.clone(), result: String::new(), how: String::new() })
+        .collect();
+    let mut live: Vec<usize> = (0..all.len()).collect();
+    let mut good_src = o.prelude.clone();
+    o.done.iter().filter(|d| good.contains(d.name.as_str())).for_each(|d| good_src += &d.rust.print());
+    std::fs::write(dir.join("planted_new.rs"), &good_src).map_err(|e| e.to_string())?;
+    loop {
+        let mut m = String::new();
+        let mut owner = vec![];
+        for &i in &live {
+            let s = format!("pub mod m{i} {{ use super::new; use super::new::*;\n{}}}\n", all[i].2.print());
+            owner.extend(std::iter::repeat_n(i, s.lines().count()));
+            m += &s;
+        }
+        let mut h = format!("{LINT}#[path = \"planted_new.rs\"]\nmod new;\n{GLUE}");
+        let skip = h.lines().count();
+        h += &m;
+        for &i in &live {
+            h += &wrapper(&all[i].2, &format!("m{i}"), &format!("tj_m{i}"));
+        }
+        std::fs::write(dir.join("planted.rs"), h).map_err(|e| e.to_string())?;
+        let r = t.rustc(
+            &dir,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "opt-level=0",
+                "-C",
+                "overflow-checks=on",
+                "-o",
+                "planted.dll",
+                "planted.rs",
+            ],
+        );
+        let Err(log) = r else { break };
+        let mut gone = HashSet::new();
+        for d in log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            if d["level"] != "error" {
+                continue;
+            }
+            for s in d["spans"].as_array().into_iter().flatten().filter(|s| s["is_primary"] == true) {
+                let at = s["line_start"].as_u64().unwrap_or(0) as usize;
+                if let Some(&i) = at.checked_sub(skip + 1).and_then(|k| owner.get(k)) {
+                    gone.insert(i);
+                    out[i].result = "rustc".into();
+                    out[i].how = d["message"].as_str().unwrap_or("").into();
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Err(format!("rustc failed on the planted build:\n{log}"));
+        }
+        live.retain(|i| !gone.contains(i));
+    }
+    let names: Vec<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
+    let source = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let dlls = build_c(t, &dir, &stem, &source, &names)?;
+    let dll = slashes(&dir.join("planted.dll"));
+    let mut jobs = vec![];
+    for &i in &live {
+        let f = prog.functions.iter().find(|f| f.name == all[i].0).unwrap();
+        let ix = names.iter().position(|n| n == &f.name).unwrap();
+        let ps = contract_for(prog, &o, f)?;
+        let mut j = job(prog, f, ps, &dlls, ix, New::Rust { dll: dll.clone(), symbol: format!("tj_m{i}") }, opt);
+        also(&mut j, &all[i].2.print());
+        j.stop_at_first = true;
+        j.patience = 400;
+        jobs.push(j);
+    }
+    for (&i, r) in live.iter().zip(engine::run_all(&jobs, &dir)) {
+        verdict(&mut out[i], r);
+    }
+    Ok(out)
+}
+
+fn verdict(p: &mut Planted, r: Outcome) {
+    (p.result, p.how) = match (r.differs, r.error) {
+        (Some(d), _) => ("caught".into(), format!("{} -> old {}; new {}", d.input, d.old, d.new)),
+        (_, Some(e)) if e.contains("died") => ("caught".into(), e),
+        _ if r.agreed == 0 => ("survived".into(), "no input could be compared".into()),
+        (_, Some(e)) => ("survived".into(), e),
+        _ => ("survived".into(), format!("{} inputs agreed", r.agreed)),
+    };
+}
+
+/// Recovers C from an exe and tests it against the exe's own machine code.
+/// Returns the report and the recovered C file.
+pub fn recover(
+    t: &Tools,
+    path: &Path,
+    about: &BTreeMap<String, String>,
+    opt: &Options,
+) -> Result<(FileReport, PathBuf), String> {
+    let r = recover_all(t, path, about, opt)?;
+    Ok((r.report, r.file))
+}
+
+struct Recovered {
+    report: FileReport,
+    file: PathBuf,
+    /// What was run for each recovered function: its place in the report, the job, the code.
+    ran: Vec<(usize, Job, crate::lift::Lifted)>,
+}
+
+fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &Options) -> Result<Recovered, String> {
+    use crate::{emit_c, lift};
+    let clock = std::time::Instant::now();
+    let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+    let dir = std::path::absolute(opt.out.join(&stem)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let exe = lift::Exe::read(path)?;
+    let all = exe.functions();
+    let mut text = format!(
+        "/* Recovered from {} by tajdid. Names and comments were not in the exe. */\n#include <stdint.h>\n",
+        path.file_name().unwrap().to_string_lossy()
+    );
+    let mut out = vec![];
+    let mut found: BTreeMap<String, (u32, lift::Lifted)> = BTreeMap::new();
+    for &rva in &all {
+        let name = format!("f_{rva:x}");
+        let mut r = FnReport {
+            name: name.clone(),
+            line: rva,
+            old: exe.listing(rva, &all),
+            new: None,
+            verdict: Verdict::Unchecked,
+            reason: None,
+            stage: None,
+            is_unsafe: false,
+            unsafe_why: None,
+            assumes: vec![],
+            outcome: None,
+        };
+        let c = lift::lift(&exe, rva, &all).and_then(|l| {
+            // `*` speaks for every function that takes four arguments.
+            let words = about.get(&name).or(about.get("*").filter(|_| l.args.len() == 4));
+            Ok((emit_c::emit(&l, &name, words.map(|s| s.as_str()))?, l))
+        });
+        match c {
+            Ok((c, l)) => {
+                text += "\n";
+                text += &c;
+                found.insert(name, (rva, l));
+                r.new = Some(c.trim_end().to_string());
+            }
+            Err(e) => {
+                r.stage = Some("refused".into());
+                r.reason = Some(e);
+            }
+        }
+        out.push(r);
+    }
+    let file = dir.join(format!("{stem}_recovered.c"));
+    std::fs::write(&file, &text).map_err(|e| e.to_string())?;
+    let prog = crate::cfront::read(t, &file)?;
+    let names: Vec<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
+    if let Some(r) = prog.refused.first() {
+        return Err(format!("the recovered C is outside our own C subset: {} ({})", r.name, r.refusal.why));
+    }
+    let mut ran = vec![];
+    if !names.is_empty() {
+        let mut jobs = vec![];
+        let mut owners = vec![];
+        let dlls = build_c(t, &dir, &format!("{stem}_recovered"), &file, &names)?;
+        if !dir.join("tj_rt.o").is_file() {
+            runtime(t, &dir)?;
+        }
+        t.clang(&dir, &["-shared", "tj_rt.o", "-o", "tj_rt.dll"])?;
+        for f in &prog.functions {
+            let (rva, l) = &found[&f.name];
+            let at = out.iter().position(|r| r.name == f.name).unwrap();
+            let words = contract::comment_above(&prog.source, f.line).unwrap_or_default();
+            let ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
+            let params = match contract::params(&ps, &[], None, &words, &[]) {
+                Ok(p) => p,
+                Err(e) => {
+                    out[at].stage = Some("contract".into());
+                    out[at].reason = Some(e);
+                    continue;
+                }
+            };
+            out[at].assumes = contract::explain(&params);
+            jobs.push(Job {
+                old: Old::Exe {
+                    path: slashes(&std::path::absolute(path).map_err(|e| e.to_string())?),
+                    rva: *rva,
+                    runtime: slashes(&dir.join("tj_rt.dll")),
+                },
+                new: New::C {
+                    checked: dlls[0].clone(),
+                    plain: dlls[1].clone(),
+                    index: names.iter().position(|n| n == &f.name).unwrap(),
+                },
+                params,
+                ret: f.ret.clone(),
+                hints: l.hints.clone(),
+                seed: opt.seed,
+                cases: opt.cases,
+                millis: opt.millis,
+                patience: 2000,
+                stop_at_first: false,
+                defined_only: false,
+            });
+            owners.push((at, l.clone()));
+        }
+        let results = engine::run_all(&jobs, &dir);
+        for (((at, l), job), o) in owners.into_iter().zip(jobs).zip(results) {
+            judge(&mut out[at], o);
+            ran.push((at, job, l));
+        }
+    }
+    let r = FileReport {
+        title: path.file_name().unwrap().to_string_lossy().into(),
+        kind: "recover".into(),
+        old_language: "machine code".into(),
+        new_language: "C".into(),
+        functions: out,
+        seconds: clock.elapsed().as_secs_f64(),
+    };
+    Ok(Recovered { report: r, file, ran })
+}
+
+/// Plants mistakes in recovered C and counts how many the tester notices.
+pub fn plant_exe(
+    t: &Tools,
+    path: &Path,
+    about: &BTreeMap<String, String>,
+    opt: &Options,
+) -> Result<Vec<Planted>, String> {
+    let base = recover_all(t, path, about, opt)?;
+    let dir = base.file.parent().unwrap().to_path_buf();
+    let mut src = String::from("#include <stdint.h>\n");
+    let mut out = vec![];
+    let mut jobs = vec![];
+    for (at, job, l) in base.ran {
+        let r = &base.report.functions[at];
+        if r.verdict != Verdict::Matches {
+            continue;
+        }
+        let good = crate::emit_c::emit(&l, "f", None).unwrap_or_default();
+        for (what, m) in crate::lift::mutants(&l) {
+            let mut p = Planted { function: r.name.clone(), mistake: what, result: String::new(), how: String::new() };
+            match crate::emit_c::emit(&m, "f", None) {
+                // The same text means the change was tidied away again.
+                Ok(c) if c == good => continue,
+                Err(_) => p.result = "refused".into(),
+                Ok(_) => {
+                    let name = format!("m{}", jobs.len());
+                    let c = crate::emit_c::emit(&m, &name, None)?;
+                    let mut j = job.clone();
+                    also(&mut j, &c);
+                    src += &c;
+                    j.stop_at_first = true;
+                    j.patience = 400;
+                    jobs.push((out.len(), j));
+                }
+            }
+            out.push(p);
+        }
+    }
+    let file = dir.join("planted.c");
+    std::fs::write(&file, src).map_err(|e| e.to_string())?;
+    let names: Vec<String> = (0..jobs.len()).map(|i| format!("m{i}")).collect();
+    let dlls = build_c(t, &dir, "planted", &file, &names)?;
+    let (at, mut jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
+    for (i, j) in jobs.iter_mut().enumerate() {
+        j.new = New::C { checked: dlls[0].clone(), plain: dlls[1].clone(), index: i };
+    }
+    for (i, r) in at.into_iter().zip(engine::run_all(&jobs, &dir)) {
+        verdict(&mut out[i], r);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers_in_new_code() {
+        let v = super::numbers("if x1 > 1_000 && c == b'a' { 0xffu8 } else { 7i32 + f_10e0(3) }");
+        assert_eq!(v, [-1000, -255, -97, -7, -3, 3, 7, 97, 255, 1000]);
+    }
+}
