@@ -556,6 +556,7 @@ fn job(p: &Program, f: &Function, c: Contract, dlls: &[String; 3], index: usize,
         patience: 2000,
         stop_at_first: false,
         defined_only: false,
+        small: false,
     }
 }
 
@@ -894,6 +895,8 @@ pub fn recover(
 struct Recovered {
     report: FileReport,
     file: PathBuf,
+    text: String,
+    known: BTreeMap<u32, crate::lift::Sig>,
     /// What was run for each recovered function: its place in the report, the job, the code.
     ran: Vec<(usize, Job, crate::lift::Lifted)>,
 }
@@ -910,9 +913,27 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         "/* Recovered from {} by reforge. Names and comments were not in the exe. */\n#include <stdint.h>\n",
         path.file_name().unwrap().to_string_lossy()
     );
+    text += "/* A number anywhere in memory, not only at an address that divides by its size. */\n";
+    for w in [16, 32, 64] {
+        text += &format!("typedef uint{w}_t any{w} __attribute__((aligned(1), may_alias));\n");
+    }
     let mut out = vec![];
     let mut found: BTreeMap<String, (u32, lift::Lifted)> = BTreeMap::new();
-    for &rva in &all {
+    let mut world = lift::World { exe: &exe, all: &all, data: exe.mentions(&all), known: BTreeMap::new() };
+    // A function comes after the ones it calls.
+    let mut order: Vec<u32> = vec![];
+    while order.len() < all.len() {
+        let free = |f: &&u32| {
+            !order.contains(f) && exe.calls(**f, &all).iter().all(|c| c == *f || order.contains(c) || !all.contains(c))
+        };
+        let next: Vec<u32> = all.iter().filter(free).copied().collect();
+        if next.is_empty() {
+            order.extend(all.iter().filter(|f| !order.contains(f)).copied().collect::<Vec<_>>());
+            break;
+        }
+        order.extend(next);
+    }
+    for &rva in &order {
         let name = format!("f_{rva:x}");
         let mut r = FnReport {
             name: name.clone(),
@@ -928,11 +949,32 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
             assumes: vec![],
             outcome: None,
         };
-        let c = lift::lift(&exe, rva, &all).and_then(|l| {
-            // `*` speaks for every function that takes four arguments.
-            let words = about.get(&name).or(about.get("*").filter(|_| l.args.len() == 4));
-            Ok((emit_c::emit(&l, &name, words.map(|s| s.as_str()))?, l))
-        });
+        let mut c = Err("a call to itself that never settled".to_string());
+        // To lift a function that calls itself, guess how it is called until the guess comes true.
+        for _ in 0..6 {
+            if exe.calls(rva, &all).contains(&rva) {
+                let first = lift::Sig { name: name.clone(), ret: Some(32), ..Default::default() };
+                world.known.entry(rva).or_insert(first);
+            }
+            let r = lift::lift(&world, rva).and_then(|l| {
+                // `*` speaks for every function that takes four arguments.
+                let words = about.get(&name).or(about.get("*").filter(|_| l.args.len() == 4));
+                Ok((emit_c::emit(&l, &name, words.map(|s| s.as_str()), &world)?, l))
+            });
+            match r {
+                Ok(((text, sig), l)) => {
+                    if world.known.insert(rva, sig.clone()).is_none_or(|old| old == sig) {
+                        c = Ok((text, l));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    world.known.remove(&rva);
+                    c = Err(e);
+                    break;
+                }
+            }
+        }
         match c {
             Ok((c, l)) => {
                 text += "\n";
@@ -947,6 +989,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         }
         out.push(r);
     }
+    out.sort_by_key(|r| r.line);
     let file = dir.join(format!("{stem}_recovered.c"));
     std::fs::write(&file, &text).map_err(|e| e.to_string())?;
     let prog = crate::cfront::read(t, &file)?;
@@ -998,6 +1041,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
                 patience: 2000,
                 stop_at_first: false,
                 defined_only: false,
+                small: false,
             });
             owners.push((at, l.clone()));
         }
@@ -1015,7 +1059,8 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         functions: out,
         seconds: clock.elapsed().as_secs_f64(),
     };
-    Ok(Recovered { report: r, file, ran })
+    let known = world.known;
+    Ok(Recovered { report: r, file, text, ran, known })
 }
 
 /// Plants mistakes in recovered C and counts how many the tester notices.
@@ -1027,7 +1072,11 @@ pub fn plant_exe(
 ) -> Result<Vec<Planted>, String> {
     let base = recover_all(t, path, about, opt)?;
     let dir = base.file.parent().unwrap().to_path_buf();
-    let mut src = String::from("#include <stdint.h>\n");
+    let exe = crate::lift::Exe::read(path)?;
+    let all = exe.functions();
+    let world = crate::lift::World { exe: &exe, all: &all, data: exe.mentions(&all), known: base.known };
+    // The mistaken versions call the good ones.
+    let mut src = base.text;
     let mut out = vec![];
     let mut jobs = vec![];
     for (at, job, l) in base.ran {
@@ -1035,16 +1084,16 @@ pub fn plant_exe(
         if r.verdict != Verdict::Matches {
             continue;
         }
-        let good = crate::emit_c::emit(&l, "f", None).unwrap_or_default();
+        let good = crate::emit_c::emit(&l, "f", None, &world).map(|c| c.0).unwrap_or_default();
         for (what, m) in crate::lift::mutants(&l) {
             let mut p = Planted { function: r.name.clone(), mistake: what, result: String::new(), how: String::new() };
-            match crate::emit_c::emit(&m, "f", None) {
+            match crate::emit_c::emit(&m, "f", None, &world).map(|c| c.0) {
                 // The same text means the change was tidied away again.
                 Ok(c) if c == good => continue,
                 Err(_) => p.result = "refused".into(),
                 Ok(_) => {
                     let name = format!("m{}", jobs.len());
-                    let c = crate::emit_c::emit(&m, &name, None)?;
+                    let c = crate::emit_c::emit(&m, &name, None, &world)?.0;
                     let mut j = job.clone();
                     also(&mut j, &c);
                     src += &c;

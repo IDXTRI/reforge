@@ -312,12 +312,26 @@ struct Types<'a> {
     signed: HashSet<Var>,
     signed_elem: HashSet<Var>,
     name: HashMap<Var, String>,
+    world: &'a World<'a>,
+    /// Buffers are plain bytes, and each access says its own size.
+    bytes: bool,
 }
 
 impl<'a> Types<'a> {
-    fn new(f: &'a Lifted) -> R<Self> {
-        let mut t =
-            Types { f, ptr: HashMap::new(), signed: HashSet::new(), signed_elem: HashSet::new(), name: HashMap::new() };
+    fn new(f: &'a Lifted, world: &'a World<'a>, bytes: bool) -> R<Self> {
+        let mut t = Types {
+            f,
+            ptr: HashMap::new(),
+            signed: HashSet::new(),
+            signed_elem: HashSet::new(),
+            name: HashMap::new(),
+            world,
+            bytes,
+        };
+        let table = |v: &Var| f.tables.iter().any(|t| t.0 == *v);
+        if bytes && !f.tables.is_empty() {
+            return Err("a table read in several sizes".into());
+        }
         let mut spots: Vec<(u8, X)> = vec![];
         let mut stores: Vec<(u8, X)> = vec![];
         t.all(&mut |x| {
@@ -335,6 +349,16 @@ impl<'a> Types<'a> {
                 }
             }
         }
+        let loose = spots.len();
+        for s in f.blocks.iter().flat_map(|b| &b.code) {
+            let St::Call(_, to, args) = s else { continue };
+            for (x, (_, w)) in args.iter().zip(&world.known[to].types) {
+                spots.extend(w.filter(|_| !matches!(x, X::K(0, _))).map(|w| (w, x.clone())));
+            }
+        }
+        if bytes {
+            spots.iter_mut().chain(&mut stores).for_each(|s| s.0 = 1);
+        }
         // Counters start from a constant; a pointer never does.
         let mut counters = HashSet::new();
         for b in &f.blocks {
@@ -344,7 +368,7 @@ impl<'a> Types<'a> {
                 }
             }
         }
-        for (w, a) in &spots {
+        for (n, (w, a)) in spots.iter().enumerate() {
             let mut ts = vec![];
             terms(a, 1, &mut ts);
             let mut c: Vec<Var> = ts
@@ -354,11 +378,13 @@ impl<'a> Types<'a> {
                     _ => None,
                 })
                 .collect();
-            c.sort_by_key(|v| !f.args.contains(&Some(*v)));
+            c.sort_by_key(|v| (!table(v), !f.args.contains(&Some(*v))));
             let Some(p) = c.first() else { return Err("an address this tool cannot explain".into()) };
             // The widest access is the element; a narrower read takes its low part.
             let e = t.ptr.entry(*p).or_insert(*w);
-            *e = (*e).max(*w);
+            if n < loose {
+                *e = (*e).max(*w);
+            }
         }
         // Pointers made from pointers.
         loop {
@@ -406,6 +432,12 @@ impl<'a> Types<'a> {
         }
         if stores.iter().any(|(w, a)| t.base(a).and_then(|p| t.ptr.get(&p)) != Some(w)) {
             return Err("one buffer written with different element sizes (perhaps a struct)".into());
+        }
+        if stores.iter().any(|(_, a)| t.base(a).is_some_and(|v| table(&v))) {
+            return Err("it writes into constant data".into());
+        }
+        if f.tables.iter().any(|v| !t.ptr.contains_key(&v.0)) {
+            return Err("the address of a table used as a number".into());
         }
         t.vote();
         Ok(t)
@@ -468,6 +500,7 @@ impl<'a> Types<'a> {
                 match s {
                     St::Set(v, x) => link(key(&X::V(*v)), x),
                     St::Store(w, a, x) => link(key(&X::Load(*w, Box::new(a.clone()))), x),
+                    _ => {}
                 }
             }
         }
@@ -598,6 +631,11 @@ impl Types<'_> {
     /// `p[i]`, `*p`
     fn spot(&self, w: u8, a: &X) -> R<(String, bool)> {
         let p = self.base(a).ok_or("an address this tool cannot explain")?;
+        if self.bytes && w > 8 {
+            let at = self.pointer(a, 1)?;
+            let at = if at.contains(' ') { format!("({at})") } else { at };
+            return Ok((format!("*(any{w} *){at}"), false));
+        }
         let mut ts = vec![];
         let k = terms(a, 1, &mut ts);
         let at = ts.iter().position(|t| *t == (1, X::V(p))).unwrap();
@@ -680,6 +718,7 @@ impl Types<'_> {
                     E { s: self.var(*v), prec: 16, w: w.max(32), signed: s || w < 32, plain: !s, literal: false }
                 }
             }
+            X::G(_) | X::Junk => return Err("a value this tool cannot explain".into()),
             X::Load(w, a) if self.elem(a).is_some_and(|e| e > *w) => {
                 let e = self.elem(a).unwrap();
                 self.ex(&X::Trunc(*w, Box::new(X::Load(e, a.clone()))))?
@@ -803,6 +842,7 @@ impl Types<'_> {
                     r
                 }
             }
+            MulHi => return Err("the high half of a 64-bit product".into()),
             Shl => {
                 let x = self.ex(a)?.force(w);
                 self.small(made(format!("{} << {}", x.at(12), self.count(b)?), 11, false, true), w)
@@ -977,6 +1017,35 @@ impl Print<'_> {
                 }
                 Ok(format!("{place} = {};", t.ex(x)?.s))
             }
+            St::Zero(_) => Err("a value this tool cannot explain".into()),
+            St::Call(v, to, args) => {
+                let sig = &t.world.known[to];
+                let mut a = vec![];
+                for (x, (ty, elem)) in args.iter().zip(&sig.types) {
+                    a.push(match elem {
+                        None => t.ex(x)?.s,
+                        Some(_) if matches!(x, X::K(0, _)) => "0".into(),
+                        Some(_) => {
+                            let from = t.base(x).ok_or("a pointer made from numbers")?;
+                            let p = t.pointer(x, t.ptr[&from])?;
+                            let plain = |s: &str| s.trim_start_matches("const ").to_string();
+                            if plain(&t.ty(from)) == plain(ty) {
+                                p
+                            } else if p.contains(' ') {
+                                format!("({})({p})", ty.trim_end())
+                            } else {
+                                format!("({}){p}", ty.trim_end())
+                            }
+                        }
+                    });
+                }
+                let call = format!("{}({});", sig.name, a.join(", "));
+                Ok(match t.name.get(v) {
+                    None => call,
+                    Some(n) if self.local.contains(v) => format!("{}{n} = {call}", t.ty(*v)),
+                    Some(n) => format!("{n} = {call}"),
+                })
+            }
             St::Set(v, x) => {
                 let name = t.var(*v);
                 let decl = if self.local.contains(v) { t.ty(*v) } else { String::new() };
@@ -1020,7 +1089,7 @@ fn sign(o: Op) -> &'static str {
     match o {
         Add => "+",
         Sub => "-",
-        Mul => "*",
+        Mul | MulHi => "*",
         And => "&",
         Or => "|",
         Xor => "^",
@@ -1031,36 +1100,79 @@ fn sign(o: Op) -> &'static str {
     }
 }
 
-/// The C for one function. `words` replaces the guessed `reforge:` line when given.
-pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
+/// The C for one function, and how others can call it.
+/// `words` replaces the guessed `reforge:` line when given.
+pub fn emit(f: &Lifted, name: &str, words: Option<&str>, world: &World) -> R<(String, Sig)> {
+    // Buffers with one kind of element read best; the rest are bytes with casts.
+    emit_as(f, name, words, world, false).or_else(|e| emit_as(f, name, words, world, true).map_err(|_| e))
+}
+
+/// `static const` lines for the tables a function reads.
+fn tables(t: &Types) -> R<String> {
+    let mut out = String::new();
+    for (v, at) in &t.f.tables {
+        let n = t.ptr[v] as usize;
+        let signed = t.signed_elem.contains(v);
+        let all = t.world.exe.table(*at).ok_or("a table outside the constant data")?;
+        // The exe does not say where a table ends. The next thing the code mentions is a good guess.
+        let next = t.world.data.range(at + 1..).next().map_or(all.len(), |d| (d - at) as usize);
+        let bytes = &all[..next.min(all.len()).min(256 * n) / n * n];
+        if bytes.is_empty() {
+            return Err("a table with no room for its elements".into());
+        }
+        let one = |b: &[u8]| {
+            let v = b.iter().rev().fold(0u64, |v, b| v << 8 | *b as u64);
+            let s = (v << (64 - 8 * n)) as i64 >> (64 - 8 * n);
+            if signed {
+                signed_number(s as u64, 8 * n as u8).s
+            } else {
+                number(v, 8 * n as u8).s
+            }
+        };
+        let list: Vec<String> = bytes.chunks_exact(n).map(one).collect();
+        out += &format!("    static const {} {}[{}] = {{", int(8 * n as u8, signed), t.var(*v), list.len());
+        if list.len() <= 16 {
+            out += &format!("{}}};\n", list.join(", "));
+        } else {
+            for l in list.chunks(16) {
+                out += &format!("\n        {},", l.join(", "));
+            }
+            out += "\n    };\n";
+        }
+    }
+    Ok(out)
+}
+
+fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bool) -> R<(String, Sig)> {
     let shape = Shape::new(f)?;
     let body = tidy(shape.tree(0, None, &mut vec![], false)?);
-    let mut t = Types::new(f)?;
+    let mut t = Types::new(f, world, bytes)?;
+    let mut used = HashSet::new();
+    t.all(&mut |x| used.extend(vars(x)));
 
+    for (v, at) in &f.tables {
+        t.name.insert(*v, format!("table_{at:x}"));
+    }
     for (i, a) in f.args.iter().enumerate() {
         if let Some(v) = a {
             t.name.insert(*v, format!("a{}", i + 1));
         }
     }
     let mut order = vec![];
-    fn names(v: &[S], out: &mut Vec<Var>) {
+    fn names(v: &[S], used: &HashSet<Var>, out: &mut Vec<Var>) {
         for s in v {
             match s {
-                S::Code(c) => c.iter().for_each(|s| {
-                    if let St::Set(v, _) = s {
-                        out.push(*v)
-                    }
-                }),
+                S::Code(c) => out.extend(c.iter().filter_map(|s| s.target()).filter(|v| used.contains(v))),
                 S::If(_, a, b) => {
-                    names(a, out);
-                    names(b, out);
+                    names(a, used, out);
+                    names(b, used, out);
                 }
-                S::Loop(b) | S::While(_, b) | S::DoWhile(b, _) => names(b, out),
+                S::Loop(b) | S::While(_, b) | S::DoWhile(b, _) => names(b, used, out),
                 _ => {}
             }
         }
     }
-    names(&body, &mut order);
+    names(&body, &used, &mut order);
     let (mut nv, mut np) = (0, 0);
     for v in &order {
         if !t.name.contains_key(v) {
@@ -1081,9 +1193,9 @@ pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
     let mut sets: HashMap<Var, Vec<usize>> = HashMap::new();
     for (i, b) in f.blocks.iter().enumerate() {
         for s in &b.code {
-            if let St::Set(v, _) = s {
-                sets.entry(*v).or_default().push(i);
-                place.entry(*v).or_default().insert(i);
+            if let Some(v) = s.target() {
+                sets.entry(v).or_default().push(i);
+                place.entry(v).or_default().insert(i);
             }
         }
         for v in b.code.iter().flat_map(|s| s.exprs()).chain(b.end.expr()).flat_map(vars) {
@@ -1110,11 +1222,9 @@ pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
     let mut opening: HashSet<Var> = HashSet::new();
     if !in_loop(0) {
         for s in &f.blocks[0].code {
-            if let St::Set(v, _) = s {
-                if top.contains(v)
-                    && f.blocks[0].code.iter().filter(|s| matches!(s, St::Set(u, _) if u == v)).count() == 1
-                {
-                    opening.insert(*v);
+            if let Some(v) = s.target() {
+                if top.contains(&v) && f.blocks[0].code.iter().filter(|s| s.target() == Some(v)).count() == 1 {
+                    opening.insert(v);
                 }
             }
         }
@@ -1135,20 +1245,32 @@ pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
         code = s.into();
     }
 
+    let writes = |v: Option<Var>| {
+        let hits = |x: &X| origin(&p.t, f, p.t.base(x)) == v;
+        f.blocks.iter().flat_map(|b| &b.code).any(|s| match s {
+            St::Store(_, x, _) => hits(x),
+            St::Call(_, to, a) => {
+                let ty = &world.known[to].types;
+                a.iter().zip(ty).any(|(x, t)| t.1.is_some() && !t.0.starts_with("const") && hits(x))
+            }
+            _ => false,
+        })
+    };
     let mut params = vec![];
+    let mut types = vec![];
     let mut guess = vec![];
     for (i, a) in f.args.iter().enumerate() {
         let n = format!("a{}", i + 1);
         match a {
-            None => params.push(format!("uint32_t {n}")),
+            None => {
+                types.push(("uint32_t ".to_string(), None));
+                params.push(format!("uint32_t {n}"));
+            }
             Some(v) => {
-                let written = f
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.code)
-                    .any(|s| matches!(s, St::Store(_, x, _) if origin(&p.t, f, p.t.base(x)) == Some(*v)));
+                let written = writes(Some(*v));
                 if let Some(w) = p.t.ptr.get(v) {
                     let c = if written { "" } else { "const " };
+                    types.push((format!("{c}{}", p.t.ty(*v)), Some(*w)));
                     params.push(format!("{c}{}{n}", p.t.ty(*v)));
                     let next = f.args.get(i + 1).copied().flatten();
                     let counted = next.is_some_and(|q| !p.t.ptr.contains_key(&q) && f.width[q] >= 32);
@@ -1160,19 +1282,15 @@ pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
                         format!("{n}[1]")
                     });
                 } else {
+                    types.push((p.t.ty(*v), None));
                     params.push(format!("{}{n}", p.t.ty(*v)));
                 }
             }
         }
     }
     // Local pointers into read-only parameters are read-only too.
-    let konst = |v: Var| {
-        !f.blocks
-            .iter()
-            .flat_map(|b| &b.code)
-            .any(|s| matches!(s, St::Store(_, x, _) if origin(&p.t, f, p.t.base(x)) == origin(&p.t, f, Some(v))))
-    };
-    let mut head = String::new();
+    let konst = |v: Var| !writes(origin(&p.t, f, Some(v)));
+    let mut head = tables(&p.t)?;
     for v in &top {
         let c = if p.t.ptr.contains_key(v) && konst(*v) { "const " } else { "" };
         head += &format!("    {c}{}{};\n", p.t.ty(*v), p.t.var(*v));
@@ -1188,7 +1306,9 @@ pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
     let words = words.map(String::from).unwrap_or(guess.join(" "));
     let note = if words.is_empty() { String::new() } else { format!("/* reforge: {words} */\n") };
     let params = if params.is_empty() { "void".into() } else { params.join(", ") };
-    Ok(format!("{note}{ret} {name}({params})\n{{\n{head}{code}}}\n"))
+    let args = f.args.iter().map(|a| a.map(|v| f.width[v])).collect();
+    let sig = Sig { name: name.into(), args, ret: f.ret, types };
+    Ok((format!("{note}{ret} {name}({params})\n{{\n{head}{code}}}\n"), sig))
 }
 
 /// The argument a pointer was made from.

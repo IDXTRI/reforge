@@ -67,7 +67,12 @@ pub struct Job {
     pub stop_at_first: bool,
     /// Do not show the new version inputs that the old one does not define.
     pub defined_only: bool,
+    /// Whole numbers only up to `SMALL`, for an exe that takes too long on big ones.
+    pub small: bool,
 }
+
+/// The largest whole number tried when bigger ones take too long.
+pub const SMALL: i128 = 24;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Found {
@@ -99,6 +104,8 @@ pub struct Outcome {
     pub branches_hit: u32,
     pub differs: Option<Found>,
     pub error: Option<String>,
+    /// Only small numbers were tried, because the old program takes too long on others.
+    pub small: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1457,8 +1464,10 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             starts: vec![],
         };
         let input = shown.show(&case);
-        if turn == Turn::Old {
-            o.error = Some(format!("the old program never finishes on {input}"));
+        if turn == Turn::Old && o.differs.is_some() {
+            // The difference stands; only making its input smaller took too long.
+        } else if turn == Turn::Old {
+            o.error = Some(format!("{ENDLESS} on {input}"));
         } else if turn == Turn::Defined {
             o.differs = Some(Found { input, old: "finishes".into(), new: "never finishes".into() });
         } else {
@@ -1468,6 +1477,16 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
         std::process::exit(0);
     });
 
+    // Machine code has no fuel counter, so the watchdog minds it.
+    let old_run = |c: &Case, o: &Outcome| -> Ran {
+        if rig.plain.is_none() {
+            *NOW.lock().unwrap() = Some((c.clone(), o.clone(), Turn::Old));
+            SINCE.store(started.elapsed().as_millis() as u64 + 1, Ordering::SeqCst);
+        }
+        let r = rig.old(c);
+        SINCE.store(0, Ordering::SeqCst);
+        r
+    };
     let new_run = |c: &Case, o: &Outcome, defined: bool| -> Option<Ran> {
         let lib = rig.new.as_ref()?;
         *NOW.lock().unwrap() = Some((c.clone(), o.clone(), if defined { Turn::Defined } else { Turn::Undefined }));
@@ -1477,7 +1496,10 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
         Some(r)
     };
 
-    let mut o = Outcome::default();
+    // The end of a table in an exe is a guess, so going past it proves nothing.
+    let guessed = matches!(rig.job.old, Old::Exe { .. });
+    let outside = |r: &Ran| guessed && matches!(r, Ran::Trap(m) if m == trap_name(18));
+    let mut o = Outcome { small: rig.job.small, ..Default::default() };
     let mut rng = Rng(rig.job.seed | 1);
     let mut good: Vec<Case> = vec![];
     let end = started + Duration::from_millis(rig.job.millis);
@@ -1489,13 +1511,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             rig.make(&mut rng)
         };
         o.tried += 1;
-        // Machine code has no fuel counter, so the watchdog minds it.
-        if rig.plain.is_none() {
-            *NOW.lock().unwrap() = Some((c.clone(), o.clone(), Turn::Old));
-            SINCE.store(started.elapsed().as_millis() as u64 + 1, Ordering::SeqCst);
-        }
-        let first = rig.old(&c);
-        SINCE.store(0, Ordering::SeqCst);
+        let first = old_run(&c, &o);
         match first {
             Ran::Slow => o.too_slow += 1,
             Ran::Trap(what) => {
@@ -1507,7 +1523,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                 let k = match o.undefined.iter().position(|u| u.what == what) {
                     Some(k) => k,
                     None => {
-                        let small = rig.shrink(c.clone(), &|c| matches!(rig.old(c), Ran::Trap(w) if w == what));
+                        let small = rig.shrink(c.clone(), &|c| matches!(old_run(c, &o), Ran::Trap(w) if w == what));
                         let shown = if rig.job.defined_only { None } else { new_run(&small, &o, false) };
                         let message = match shown {
                             Some(Ran::Trap(m)) => m,
@@ -1542,7 +1558,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                 if leaks > 0 {
                     o.leaks += 1;
                     if o.leak_input.is_empty() {
-                        let small = rig.shrink(c.clone(), &|c| matches!(rig.old(c), Ran::Fine(_, l) if l > 0));
+                        let small = rig.shrink(c.clone(), &|c| matches!(old_run(c, &o), Ran::Fine(_, l) if l > 0));
                         o.leak_input = rig.show(&small);
                     }
                 }
@@ -1551,27 +1567,47 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     o.agreed += 1;
                     continue;
                 }
+                if outside(&got) {
+                    let what = format!("{OUTSIDE}, whose end is only a guess");
+                    let k = o.undefined.iter().position(|u| u.what == what).unwrap_or_else(|| {
+                        let input = rig.show(&c);
+                        let what = what.clone();
+                        o.undefined.push(Undefined { what, input, ..Default::default() });
+                        o.undefined.len() - 1
+                    });
+                    o.undefined[k].count += 1;
+                    o.undefined[k].stopped += 1;
+                    o.undefined[k].message = trap_name(18).into();
+                    continue;
+                }
+                // Keep what was found, in case a smaller input takes the old program too long.
+                let found = |c: &Case, want: &Seen, got: &Ran| {
+                    let (old, new) = match got {
+                        Ran::Fine(g, _) if want.is(g) => ("frees its memory".into(), "loses memory".into()),
+                        Ran::Fine(g, _) => (rig.say(c, want, Some(g)), rig.say(c, g, Some(want))),
+                        Ran::Trap(m) => (rig.say(c, want, None), format!("stops: {m}")),
+                        _ => (rig.say(c, want, None), "never finishes".into()),
+                    };
+                    Some(Found { input: rig.show(c), old, new })
+                };
+                o.differs = found(&c, &want, &got);
                 let small = if rig.job.stop_at_first {
                     c
                 } else {
-                    rig.shrink(c, &|c| match rig.old(c) {
+                    rig.shrink(c, &|c| match old_run(c, &o) {
                         Ran::Fine(want, leaks) => match new_run(c, &o, true) {
                             Some(Ran::Fine(g, l)) => !want.is(&g) || l > leaks,
+                            Some(g) if outside(&g) => false,
                             _ => true,
                         },
                         _ => false,
                     })
                 };
-                let Ran::Fine(want, _) = rig.old(&small) else {
+                let Ran::Fine(want, _) = old_run(&small, &o) else {
                     return Err("an input stopped being repeatable".into());
                 };
-                let (old, new) = match new_run(&small, &o, true) {
-                    Some(Ran::Fine(g, _)) if want.is(&g) => ("frees its memory".into(), "loses memory".into()),
-                    Some(Ran::Fine(g, _)) => (rig.say(&small, &want, Some(&g)), rig.say(&small, &g, Some(&want))),
-                    Some(Ran::Trap(m)) => (rig.say(&small, &want, None), format!("stops: {m}")),
-                    _ => (rig.say(&small, &want, None), "never finishes".into()),
-                };
-                o.differs = Some(Found { input: rig.show(&small), old, new });
+                let Some(got) = new_run(&small, &o, true) else { break };
+                o.differs = found(&small, &want, &got);
                 break;
             }
         }
@@ -1597,7 +1633,29 @@ pub fn worker(job: &str, out: &str) {
     std::fs::write(out, serde_json::to_string(&o).unwrap()).expect("cannot write the result");
 }
 
+/// Not a fault of the old program: the exe does not say where a table ends.
+pub const OUTSIDE: &str = "reading outside a table of the exe";
+const ENDLESS: &str = "the old program never finishes";
+
+/// Like `run_once`, and again with small numbers when an exe takes too long on others.
 fn run_one(me: &std::path::Path, job: &Job, dir: &std::path::Path, i: usize) -> Outcome {
+    let o = run_once(me, job, dir, i);
+    if !o.error.as_ref().is_some_and(|e| e.starts_with(ENDLESS)) {
+        return o;
+    }
+    let mut job = job.clone();
+    job.small = true;
+    for p in &mut job.params {
+        if let Kind::Num { ty, lo, hi } = &mut p.kind {
+            if !ty.is_float() {
+                (*lo, *hi) = ((*lo).max(-SMALL), (*hi).min(SMALL));
+            }
+        }
+    }
+    run_once(me, &job, dir, i)
+}
+
+fn run_once(me: &std::path::Path, job: &Job, dir: &std::path::Path, i: usize) -> Outcome {
     let (j, o) = (dir.join(format!("job{i}.json")), dir.join(format!("out{i}.json")));
     std::fs::remove_file(&o).ok();
     std::fs::write(&j, serde_json::to_string(job).unwrap()).expect("cannot write the job");

@@ -10,7 +10,10 @@ const FA: Var = 16;
 const FB: Var = 17;
 const T0: Var = 18;
 const T1: Var = 19;
-const REGS: usize = 20;
+/// What a call returned.
+const T2: Var = 20;
+/// Places on the stack get the numbers from here on.
+const REGS: usize = 21;
 const RAX: Var = 0;
 /// rcx, rdx, r8, r9: where Windows puts the first four arguments.
 pub const ARGS: [Var; 4] = [1, 2, 8, 9];
@@ -26,6 +29,8 @@ pub enum Op {
     Shl,
     Shr,
     Sar,
+    /// The high half of a 64-bit by 64-bit product.
+    MulHi,
     Udiv,
     Urem,
     Sdiv,
@@ -72,6 +77,10 @@ impl Cc {
 pub enum X {
     K(u64, u8),
     V(Var),
+    /// The address of constant data in the exe.
+    G(u32),
+    /// What a call leaves in a register that it may use freely.
+    Junk,
     Bin(Op, u8, Box<X>, Box<X>),
     Ext(bool, u8, u8, Box<X>),
     Trunc(u8, Box<X>),
@@ -86,6 +95,30 @@ pub enum X {
 pub enum St {
     Set(Var, X),
     Store(u8, X, X),
+    /// The result, the function, its arguments.
+    Call(Var, u32, Vec<X>),
+    /// The rest is only right if this is 0, which has to show while tidying.
+    Zero(X),
+}
+
+/// How to call a function that is already recovered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sig {
+    pub name: String,
+    /// Width of each argument; nothing for one that is never looked at.
+    pub args: Vec<Option<u8>>,
+    pub ret: Option<u8>,
+    /// The C type of each argument, and for pointers the bytes per element.
+    pub types: Vec<(String, Option<u8>)>,
+}
+
+/// Everything a function may refer to outside itself.
+pub struct World<'a> {
+    pub exe: &'a Exe,
+    pub all: &'a [u32],
+    /// Every address of constant data that the code mentions.
+    pub data: BTreeSet<u32>,
+    pub known: BTreeMap<u32, Sig>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,8 +143,14 @@ pub struct Lifted {
     pub args: Vec<Option<Var>>,
     pub ret: Option<u8>,
     pub hints: Vec<i128>,
+    /// Variables that stand for constant tables, and where those are.
+    pub tables: Vec<(Var, u32)>,
     /// Registers read before anything was put in them.
     stray: Vec<Var>,
+    /// Registers and stack places before they are split up.
+    regs: usize,
+    /// Arguments after the fourth: where on the stack, and which one.
+    more: Vec<(Var, usize)>,
 }
 
 type R<T> = Result<T, String>;
@@ -121,6 +160,8 @@ type R<T> = Result<T, String>;
 pub struct Exe {
     bytes: Vec<u8>,
     sections: Vec<(u32, u32, u32)>,
+    /// Data: address, size, place in the file, may be written.
+    data: Vec<(u32, u32, u32, bool)>,
     pub entry: u32,
 }
 
@@ -135,14 +176,17 @@ impl Exe {
                 return None;
             }
             let (n, opt) = (u16_(pe + 6)? as usize, u16_(pe + 20)? as usize);
-            let mut sections = vec![];
+            let (mut sections, mut data) = (vec![], vec![]);
             for i in 0..n {
                 let s = pe + 24 + opt + i * 40;
-                if u32_(s + 36)? & 0x2000_0000 != 0 {
-                    sections.push((u32_(s + 12)?, u32_(s + 8)?.min(u32_(s + 16)?), u32_(s + 20)?));
+                let (flags, size) = (u32_(s + 36)?, u32_(s + 8)?.min(u32_(s + 16)?));
+                if flags & 0x2000_0000 != 0 {
+                    sections.push((u32_(s + 12)?, size, u32_(s + 20)?));
+                } else {
+                    data.push((u32_(s + 12)?, size, u32_(s + 20)?, flags & 0x8000_0000 != 0));
                 }
             }
-            Some(Exe { entry: u32_(pe + 24 + 16)?, sections, bytes: vec![] })
+            Some(Exe { entry: u32_(pe + 24 + 16)?, sections, data, bytes: vec![] })
         };
         let e = parse().ok_or(format!("{} is not a 64-bit Windows exe", path.display()))?;
         Ok(Exe { bytes, ..e })
@@ -153,8 +197,32 @@ impl Exe {
         self.bytes.get((raw + rva - va) as usize..(raw + size) as usize)
     }
 
-    /// The instructions of the function at `rva`, following its branches.
-    fn function(&self, rva: u32) -> R<BTreeMap<u32, Instruction>> {
+    /// The constant data from here to the end of its section.
+    pub fn table(&self, rva: u32) -> Option<&[u8]> {
+        let (va, size, raw, _) = self.data.iter().find(|s| rva >= s.0 && rva < s.0 + s.1 && !s.3)?;
+        self.bytes.get((raw + rva - va) as usize..(raw + size) as usize)
+    }
+
+    /// Every address of data that these functions mention.
+    pub fn mentions(&self, all: &[u32]) -> BTreeSet<u32> {
+        let ins = all.iter().flat_map(|f| self.function(*f, all).unwrap_or_default().into_values());
+        ins.filter(|i| i.is_ip_rel_memory_operand()).map(|i| i.ip_rel_memory_address() as u32).collect()
+    }
+
+    /// The functions that this one calls.
+    pub fn calls(&self, rva: u32, all: &[u32]) -> BTreeSet<u32> {
+        let ins = self.function(rva, all).unwrap_or_default();
+        let to = |i: &Instruction| match i.flow_control() {
+            FlowControl::Call | FlowControl::UnconditionalBranch => Some(i.near_branch_target() as u32),
+            _ => None,
+        };
+        let jump = |i: &Instruction| i.flow_control() == FlowControl::Call;
+        ins.values().filter_map(|i| to(i).filter(|t| jump(i) || (*t != rva && all.contains(t)))).collect()
+    }
+
+    /// The instructions of the function at `rva`, following its branches, but not into
+    /// the other functions in `all`.
+    fn function(&self, rva: u32, all: &[u32]) -> R<BTreeMap<u32, Instruction>> {
         let mut out = BTreeMap::new();
         let mut todo = vec![rva];
         while let Some(at) = todo.pop() {
@@ -176,7 +244,10 @@ impl Exe {
                     FlowControl::Return => break,
                     FlowControl::ConditionalBranch => todo.push(i.near_branch_target() as u32),
                     FlowControl::UnconditionalBranch => {
-                        todo.push(i.near_branch_target() as u32);
+                        let t = i.near_branch_target() as u32;
+                        if t == rva || !all.contains(&t) {
+                            todo.push(t);
+                        }
                         break;
                     }
                     _ => return Err(format!("the instruction `{}`", text(&i))),
@@ -188,7 +259,7 @@ impl Exe {
 
     /// The machine code as text, with padding left out.
     pub fn listing(&self, rva: u32, all: &[u32]) -> String {
-        let ins = match self.function(rva) {
+        let ins = match self.function(rva, all) {
             Ok(i) => i,
             Err(e) => return format!("; {e}"),
         };
@@ -222,7 +293,7 @@ impl Exe {
         let mut found = BTreeSet::from([self.entry]);
         let mut todo = vec![self.entry];
         while let Some(f) = todo.pop() {
-            for i in self.function(f).unwrap_or_default().values() {
+            for i in self.function(f, &[]).unwrap_or_default().values() {
                 if i.mnemonic() == Mnemonic::Call && i.op0_kind() == OpKind::NearBranch64 {
                     let t = i.near_branch_target() as u32;
                     if found.insert(t) {
@@ -270,22 +341,29 @@ enum Flags {
     Result(u8),
     /// From an addition: result in FA, first operand in FB.
     Add(u8),
+    /// A result in FA, and the carry as 0 or 1 in FB.
+    Carry(u8),
 }
 
-struct Lift {
+struct Lift<'a> {
     code: Vec<St>,
     flags: Flags,
     /// What rdx holds, as far as a division cares.
     high: High,
-    pushed: Vec<Var>,
     hints: Vec<i128>,
+    /// How far the stack has grown since the start of the function.
+    frame: i64,
+    /// Places on the stack that were used so far, counted from the start of the function.
+    slots: &'a mut Vec<(i64, u8)>,
+    world: &'a World<'a>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum High {
     Unknown,
     Zero,
-    Sign,
+    /// The sign of a number of this width in rax.
+    Sign(u8),
 }
 
 fn reg(r: Register) -> R<(Var, u8)> {
@@ -315,13 +393,20 @@ fn reg(r: Register) -> R<(Var, u8)> {
 }
 
 fn read(r: Register) -> R<X> {
+    // The second byte of a register, as an 8-bit division leaves its remainder.
+    if let Some(v) = [Register::AH, Register::CH, Register::DH, Register::BH].iter().position(|h| *h == r) {
+        return Ok(X::Trunc(8, b(bin(Op::Shr, 64, X::V(v), k(8, 32)))));
+    }
     let (v, w) = reg(r)?;
     Ok(if w == 64 { X::V(v) } else { X::Trunc(w, b(X::V(v))) })
 }
 
 fn address(i: &Instruction) -> R<X> {
-    if i.is_ip_rel_memory_operand() || (i.memory_base() == Register::None && i.memory_index() == Register::None) {
-        return Err("it reads a table or a global stored in the exe".into());
+    if i.is_ip_rel_memory_operand() {
+        return Ok(X::G(i.ip_rel_memory_address() as u32));
+    }
+    if i.memory_base() == Register::None && i.memory_index() == Register::None {
+        return Err("an address that is written into the code".into());
     }
     if i.segment_prefix() != Register::None {
         return Err("a segment register".into());
@@ -337,9 +422,10 @@ fn address(i: &Instruction) -> R<X> {
     Ok(a)
 }
 
-impl Lift {
+impl Lift<'_> {
     fn width(&self, i: &Instruction, n: u32) -> R<u8> {
         Ok(match i.op_kind(n) {
+            OpKind::Register if i.op_register(n).is_gpr8() => 8,
             OpKind::Register => reg(i.op_register(n))?.1,
             OpKind::Memory => (i.memory_size().size() * 8) as u8,
             _ => 0,
@@ -348,6 +434,15 @@ impl Lift {
     fn get(&mut self, i: &Instruction, n: u32, w: u8) -> R<X> {
         Ok(match i.op_kind(n) {
             OpKind::Register => read(i.op_register(n))?,
+            OpKind::Memory if i.memory_base() == Register::RSP && i.memory_index() == Register::None => {
+                let w = (i.memory_size().size() * 8) as u8;
+                let v = self.slot(i.memory_displacement64() as i64 - self.frame, w);
+                if w == 64 {
+                    X::V(v)
+                } else {
+                    X::Trunc(w, b(X::V(v)))
+                }
+            }
             OpKind::Memory => X::Load((i.memory_size().size() * 8) as u8, b(address(i)?)),
             _ => {
                 let v = i.immediate(n);
@@ -356,6 +451,53 @@ impl Lift {
                 k(v, w)
             }
         })
+    }
+    /// The variable for a place on the stack.
+    fn slot(&mut self, at: i64, w: u8) -> Var {
+        let n = self.slots.iter().position(|s| s.0 == at).unwrap_or_else(|| {
+            self.slots.push((at, w));
+            self.slots.len() - 1
+        });
+        self.slots[n].1 = self.slots[n].1.max(w);
+        REGS + n
+    }
+    fn call(&mut self, to: u32, tail: bool) -> R<()> {
+        let Some(sig) = self.world.known.get(&to) else {
+            return Err(format!("it calls `f_{to:x}`, which could not be recovered"));
+        };
+        if tail && sig.args.len() > 4 {
+            return Err("it ends by jumping into a function with more than four arguments".into());
+        }
+        let mut args = vec![];
+        for (n, w) in sig.args.iter().enumerate() {
+            let v = match ARGS.get(n) {
+                Some(r) => *r,
+                None => self.slot(8 * n as i64 - self.frame, w.unwrap_or(32)),
+            };
+            args.push(match w {
+                None => k(0, 32),
+                Some(64) => X::V(v),
+                Some(w) => X::Trunc(*w, b(X::V(v))),
+            });
+        }
+        self.code.push(St::Call(T2, to, args));
+        for v in [1, 2, 8, 9, 10, 11] {
+            self.code.push(St::Set(v, X::Junk));
+        }
+        self.code.push(St::Set(
+            RAX,
+            match sig.ret {
+                None => X::Junk,
+                Some(64) => X::V(T2),
+                Some(32) => X::Ext(false, 32, 64, b(X::Trunc(32, b(X::V(T2))))),
+                Some(w) => {
+                    let rest = bin(Op::And, 64, X::Junk, k(!((1u64 << w) - 1), 64));
+                    bin(Op::Or, 64, rest, X::Ext(false, w, 64, b(X::Trunc(w, b(X::V(T2))))))
+                }
+            },
+        ));
+        (self.flags, self.high) = (Flags::None, High::Unknown);
+        Ok(())
     }
     fn set(&mut self, v: Var, w: u8, x: X) {
         if v == 2 {
@@ -373,6 +515,19 @@ impl Lift {
             OpKind::Register => {
                 let (v, _) = reg(i.op_register(0))?;
                 self.set(v, w, x);
+            }
+            OpKind::Memory if i.memory_base() == Register::RSP && i.memory_index() == Register::None => {
+                let v = self.slot(i.memory_displacement64() as i64 - self.frame, w);
+                let x = match w {
+                    64 => x,
+                    _ => bin(
+                        Op::Or,
+                        64,
+                        bin(Op::And, 64, X::V(v), k(!((1u64 << w) - 1), 64)),
+                        X::Ext(false, w, 64, b(x)),
+                    ),
+                };
+                self.code.push(St::Set(v, x));
             }
             OpKind::Memory => {
                 let a = address(i)?;
@@ -414,10 +569,12 @@ impl Lift {
                 };
                 cmp(cc, w, at(FA, w), at(FB, w))
             }
-            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w), C::e) => zero(Cc::Eq, w),
-            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w), C::ne) => zero(Cc::Ne, w),
-            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w), C::s) => zero(Cc::Slt, w),
-            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w), C::ns) => zero(Cc::Sge, w),
+            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w) | Flags::Carry(w), C::e) => zero(Cc::Eq, w),
+            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w) | Flags::Carry(w), C::ne) => zero(Cc::Ne, w),
+            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w) | Flags::Carry(w), C::s) => zero(Cc::Slt, w),
+            (Flags::Logic(w) | Flags::Result(w) | Flags::Add(w) | Flags::Carry(w), C::ns) => zero(Cc::Sge, w),
+            (Flags::Logic(w), C::b) => zero(Cc::Ult, w),
+            (Flags::Logic(w), C::ae) => zero(Cc::Uge, w),
             (Flags::Logic(w), C::l) => zero(Cc::Slt, w),
             (Flags::Logic(w), C::ge) => zero(Cc::Sge, w),
             (Flags::Logic(w), C::le) => zero(Cc::Sle, w),
@@ -425,6 +582,10 @@ impl Lift {
             (Flags::Logic(w), C::a) => zero(Cc::Ne, w),
             (Flags::Logic(w), C::be) => zero(Cc::Eq, w),
             (Flags::Add(w), C::b) => cmp(Cc::Ult, w, at(FA, w), at(FB, w)),
+            (Flags::Add(_) | Flags::Carry(_), C::be) => X::Either(b(self.cond(C::b)?), b(self.cond(C::e)?)),
+            (Flags::Add(_) | Flags::Carry(_), C::a) => X::Both(b(self.cond(C::ae)?), b(self.cond(C::ne)?)),
+            (Flags::Carry(_), C::b) => cmp(Cc::Ne, 8, at(FB, 8), k(0, 8)),
+            (Flags::Carry(_), C::ae) => cmp(Cc::Eq, 8, at(FB, 8), k(0, 8)),
             (Flags::Add(w), C::ae) => cmp(Cc::Uge, w, at(FA, w), at(FB, w)),
             _ => return no(),
         })
@@ -444,10 +605,21 @@ impl Lift {
         match m {
             M::Nop | M::Ret | M::Jmp => {}
             M::Push => {
-                if !self.code.is_empty() {
-                    return Err("saving a register in the middle of the function".into());
-                }
-                self.pushed.push(reg(i.op_register(0))?.0);
+                let (v, w) = reg(i.op_register(0))?;
+                self.frame += 8;
+                let to = self.slot(-self.frame, w);
+                self.code.push(St::Set(to, X::V(v)));
+            }
+            M::Pop => {
+                let (v, w) = reg(i.op_register(0))?;
+                let from = self.slot(-self.frame, w);
+                self.frame -= 8;
+                self.set(v, 64, X::V(from));
+            }
+            M::Add | M::Sub if i.op0_register() == Register::RSP && i.op_kind(1) != OpKind::Register => {
+                let n = i.immediate(1) as i64;
+                self.frame += if m == M::Sub { n } else { -n };
+                self.flags = Flags::None;
             }
             M::Mov => {
                 let x = self.get(i, 1, w)?;
@@ -504,11 +676,49 @@ impl Lift {
                     M::Neg => bin(Op::Sub, w, k(0, w), x),
                     _ => bin(Op::Xor, w, x, k(u64::MAX, w)),
                 };
-                if m != M::Not {
+                if m == M::Neg {
+                    let c = X::Cmp(Cc::Ne, w, b(r.clone()), b(k(0, w)));
+                    self.keep(FB, X::Sel(8, b(c), b(k(1, 8)), b(k(0, 8))), 8);
+                    self.keep(FA, r.clone(), w);
+                    self.flags = Flags::Carry(w);
+                } else if m != M::Not {
+                    // These two leave the carry as it was; nothing here keeps track of that.
                     self.keep(FA, r.clone(), w);
                     self.flags = Flags::Result(w);
                 }
                 self.put(i, w, r)?;
+            }
+            M::Adc | M::Sbb => {
+                let c = self.cond(ConditionCode::b)?;
+                self.keep(T0, X::Sel(8, b(c), b(k(1, 8)), b(k(0, 8))), 8);
+                let c = X::Trunc(8, b(X::V(T0)));
+                let more = X::Cmp(Cc::Ne, 8, b(c.clone()), b(k(0, 8)));
+                let c = if w == 8 { c } else { X::Ext(false, 8, w, b(c)) };
+                let carry;
+                if same && m == M::Sbb {
+                    self.put(i, w, bin(Op::Sub, w, k(0, w), c))?;
+                    carry = more;
+                } else {
+                    let (x, y) = (self.get(i, 0, w)?, self.get(i, 1, w)?);
+                    let at = |v: Var| if w == 64 { X::V(v) } else { X::Trunc(w, b(X::V(v))) };
+                    self.keep(T1, x, w);
+                    let part = |cc, x, y| {
+                        let same = X::Cmp(Cc::Eq, w, b(X::clone(&x)), b(X::clone(&y)));
+                        X::Either(b(X::Cmp(cc, w, b(x), b(y))), b(X::Both(b(more), b(same))))
+                    };
+                    if m == M::Adc {
+                        self.put(i, w, bin(Op::Add, w, bin(Op::Add, w, at(T1), y), c))?;
+                        carry = part(Cc::Ult, self.get(i, 0, w)?, at(T1));
+                    } else {
+                        self.keep(FB, y, w);
+                        self.put(i, w, bin(Op::Sub, w, bin(Op::Sub, w, at(T1), at(FB)), c))?;
+                        carry = part(Cc::Ult, at(T1), at(FB));
+                    }
+                }
+                self.keep(FB, X::Sel(8, b(carry), b(k(1, 8)), b(k(0, 8))), 8);
+                let r = self.get(i, 0, w)?;
+                self.keep(FA, r, w);
+                self.flags = Flags::Carry(w);
             }
             M::Cmp => {
                 let (x, y) = (self.get(i, 0, w)?, self.get(i, 1, w)?);
@@ -530,10 +740,23 @@ impl Lift {
                     _ => k(i.immediate(1) & mask, 32),
                 };
                 let X::K(c, _) = n else {
-                    if w < 32 || matches!(m, M::Rol | M::Ror) {
-                        return Err("a shift by a changing number of bits on a small value".into());
-                    }
                     self.flags = Flags::None;
+                    if matches!(m, M::Rol | M::Ror) {
+                        if w < 32 {
+                            return Err("a rotation of a small value by a changing number of bits".into());
+                        }
+                        let back = bin(Op::And, 32, bin(Op::Sub, 32, k(0, 32), n.clone()), k(mask, 32));
+                        let (l, r) = if m == M::Rol { (n, back) } else { (back, n) };
+                        let v = bin(Op::Or, w, bin(Op::Shl, w, x.clone(), l), bin(Op::Shr, w, x, r));
+                        return self.put(i, w, v);
+                    }
+                    if w < 32 {
+                        // The processor counts up to 31 here too, so do it in 32 bits.
+                        let op = if m == M::Shl || m == M::Sal { Op::Shl } else { Op::Sar };
+                        let wide = X::Ext(m == M::Sar, w, 32, b(x));
+                        let op = if m == M::Shr { Op::Shr } else { op };
+                        return self.put(i, w, X::Trunc(w, b(bin(op, 32, wide, n))));
+                    }
                     let op = if m == M::Sar {
                         Op::Sar
                     } else if m == M::Shr {
@@ -578,19 +801,80 @@ impl Lift {
             M::Cdq => {
                 let hi = bin(Op::Sar, 32, X::Trunc(32, b(X::V(RAX))), k(31, 32));
                 self.set(2, 32, hi);
-                self.high = High::Sign;
+                self.high = High::Sign(32);
+            }
+            M::Cbw => self.set(RAX, 16, X::Ext(true, 8, 16, b(X::Trunc(8, b(X::V(RAX)))))),
+            M::Cwd => {
+                let hi = bin(Op::Sar, 16, X::Trunc(16, b(X::V(RAX))), k(15, 32));
+                self.set(2, 16, hi);
+                self.high = High::Sign(16);
+            }
+            M::Cqo => {
+                self.set(2, 64, bin(Op::Sar, 64, X::V(RAX), k(63, 32)));
+                self.high = High::Sign(64);
+            }
+            M::Mul if w == 8 => {
+                let y = self.get(i, 0, 8)?;
+                let up = |x: X| X::Ext(false, 8, 16, b(x));
+                let p = bin(Op::Mul, 16, up(X::Trunc(8, b(X::V(RAX)))), up(y));
+                self.flags = Flags::None;
+                self.set(RAX, 16, p);
+            }
+            M::Mul => {
+                let y = self.get(i, 0, w)?;
+                let x = if w == 64 { X::V(RAX) } else { X::Trunc(w, b(X::V(RAX))) };
+                self.flags = Flags::None;
+                if w == 64 {
+                    self.keep(T0, x, 64);
+                    self.keep(T1, y, 64);
+                    self.set(RAX, 64, bin(Op::Mul, 64, X::V(T0), X::V(T1)));
+                    self.set(2, 64, bin(Op::MulHi, 64, X::V(T0), X::V(T1)));
+                } else {
+                    let up = |x: X| X::Ext(false, w, 2 * w, b(x));
+                    self.keep(T0, bin(Op::Mul, 2 * w, up(x), up(y)), 2 * w);
+                    let p = if w == 32 { X::V(T0) } else { X::Trunc(32, b(X::V(T0))) };
+                    self.set(RAX, w, X::Trunc(w, b(p.clone())));
+                    self.set(2, w, X::Trunc(w, b(bin(Op::Shr, 2 * w, p, k(w as u64, 32)))));
+                }
             }
             M::Div | M::Idiv => {
-                let want = if m == M::Div { High::Zero } else { High::Sign };
-                if self.high != want || w < 32 || (w == 64 && m == M::Idiv) {
-                    return Err("a division of a double-width number".into());
+                let want = if m == M::Div { High::Zero } else { High::Sign(w) };
+                let (d, r) = if m == M::Div { (Op::Udiv, Op::Urem) } else { (Op::Sdiv, Op::Srem) };
+                let signed = m == M::Idiv;
+                self.flags = Flags::None;
+                if w == 8 {
+                    // ax by 8 bits: the quotient goes to al and the remainder to ah.
+                    let y = self.get(i, 0, 8)?;
+                    self.keep(T0, X::Ext(signed, 16, 32, b(X::Trunc(16, b(X::V(RAX))))), 32);
+                    self.keep(T1, X::Ext(signed, 8, 32, b(y)), 32);
+                    let at = |v: Var| X::Trunc(32, b(X::V(v)));
+                    let low = |o: Op| X::Ext(false, 8, 16, b(X::Trunc(8, b(bin(o, 32, at(T0), at(T1))))));
+                    self.set(RAX, 16, bin(Op::Or, 16, bin(Op::Shl, 16, low(r), k(8, 32)), low(d)));
+                    return Ok(());
+                }
+                if self.high != want && w < 64 {
+                    // The dividend is rdx:rax. A quotient that does not fit stops the exe.
+                    let part = |v: Var| X::Ext(false, w, 2 * w, b(X::Trunc(w, b(X::V(v)))));
+                    let n = bin(Op::Or, 2 * w, bin(Op::Shl, 2 * w, part(2), k(w as u64, 32)), part(RAX));
+                    let y = X::Ext(signed, w, 2 * w, b(self.get(i, 0, w)?));
+                    self.keep(T0, n, 2 * w);
+                    self.keep(T1, y, 2 * w);
+                    let at = |v: Var| if w == 32 { X::V(v) } else { X::Trunc(32, b(X::V(v))) };
+                    self.set(RAX, w, X::Trunc(w, b(bin(d, 2 * w, at(T0), at(T1)))));
+                    self.set(2, w, X::Trunc(w, b(bin(r, 2 * w, at(T0), at(T1)))));
+                    return Ok(());
+                }
+                if self.high != want {
+                    if signed {
+                        return Err("a division of a 128-bit number".into());
+                    }
+                    self.code.push(St::Zero(X::V(2)));
                 }
                 let y = self.get(i, 0, w)?;
                 let x = if w == 64 { X::V(RAX) } else { X::Trunc(w, b(X::V(RAX))) };
                 self.keep(T0, x, w);
                 self.keep(T1, y, w);
                 let at = |v: Var| if w == 64 { X::V(v) } else { X::Trunc(w, b(X::V(v))) };
-                let (d, r) = if m == M::Div { (Op::Udiv, Op::Urem) } else { (Op::Sdiv, Op::Srem) };
                 self.set(RAX, w, bin(d, w, at(T0), at(T1)));
                 self.set(2, w, bin(r, w, at(T0), at(T1)));
                 self.flags = Flags::None;
@@ -601,13 +885,11 @@ impl Lift {
                     self.put(i, 8, X::Sel(8, b(c), b(k(1, 8)), b(k(0, 8))))?;
                 } else {
                     let (x, y) = (self.get(i, 1, w)?, self.get(i, 0, w)?);
-                    if matches!(x, X::Load(..)) {
-                        return Err("a conditional read from memory".into());
-                    }
                     self.put(i, w, X::Sel(w, b(c), b(x), b(y)))?;
                 }
             }
-            M::Call => return Err("it calls another function".into()),
+            M::Call if i.op0_kind() == OpKind::NearBranch64 => self.call(i.near_branch_target() as u32, false)?,
+            M::Call => return Err("a call through a pointer".into()),
             _ if i.flow_control() == FlowControl::ConditionalBranch => {}
             _ => return Err(format!("the instruction `{}`", text(i))),
         }
@@ -617,16 +899,30 @@ impl Lift {
 
 // ---------------------------------------------------------------- the function
 
-pub fn lift(exe: &Exe, rva: u32, all: &[u32]) -> R<Lifted> {
-    let ins = exe.function(rva)?;
+pub fn lift(world: &World, rva: u32) -> R<Lifted> {
+    let r = lift_as(world, rva, 64);
+    if !r.as_ref().is_err_and(|e| e == NOBODY) {
+        return r;
+    }
+    // A function that returns a byte leaves anything it likes in the rest of rax.
+    lift_as(world, rva, 8).or_else(|_| lift_as(world, rva, 16)).or(r)
+}
+
+const NOBODY: &str = "it uses a register nobody set";
+
+/// `ret` is how many bits of rax count as the result.
+fn lift_as(world: &World, rva: u32, ret: u8) -> R<Lifted> {
+    let other = |t: u32| t != rva && world.all.contains(&t);
+    let ins = world.exe.function(rva, world.all)?;
     let mut leaders = BTreeSet::from([rva]);
     for i in ins.values() {
         if matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
             let t = i.near_branch_target() as u32;
-            if t != rva && all.contains(&t) {
-                return Err("it ends by jumping into another function".into());
+            if !other(t) {
+                leaders.insert(t);
+            } else if i.flow_control() == FlowControl::ConditionalBranch {
+                return Err("a condition that jumps into another function".into());
             }
-            leaders.insert(t);
             leaders.insert(i.next_ip() as u32);
         }
     }
@@ -634,61 +930,121 @@ pub fn lift(exe: &Exe, rva: u32, all: &[u32]) -> R<Lifted> {
     let order: Vec<u32> = leaders.iter().copied().collect();
     let index =
         |a: u32| order.iter().position(|x| *x == a).ok_or("a jump into the middle of an instruction".to_string());
-    let mut blocks = vec![];
+    // The entry must come first, and nothing may jump back to it by number.
+    if index(rva)? != 0 {
+        return Err("code before its own start".into());
+    }
+    let mut blocks: Vec<Option<Block>> = vec![None; order.len()];
+    let mut frames: Vec<Option<i64>> = vec![None; order.len()];
     let mut hints = vec![];
-    let mut saved: Vec<Var> = vec![];
-    for &start in &order {
-        let mut l = Lift { code: vec![], flags: Flags::None, high: High::Unknown, pushed: vec![], hints: vec![] };
-        let mut at = start;
-        let mut pops = vec![];
+    let mut slots = vec![];
+    frames[0] = Some(0);
+    let mut todo = vec![0];
+    while let Some(n) = todo.pop() {
+        let mut l = Lift {
+            code: vec![],
+            flags: Flags::None,
+            high: High::Unknown,
+            hints: vec![],
+            frame: frames[n].unwrap(),
+            slots: &mut slots,
+            world,
+        };
+        let mut at = order[n];
         let end = loop {
             let i = ins.get(&at).ok_or("code that runs off the end")?;
-            if i.mnemonic() == Mnemonic::Pop {
-                pops.push(reg(i.op_register(0))?.0);
-            } else {
-                if !pops.is_empty() && i.mnemonic() != Mnemonic::Ret {
-                    return Err("restoring a register in the middle of the function".into());
-                }
-                l.step(i)?;
-            }
+            l.step(i)?;
             let next = i.next_ip() as u32;
+            let to = i.near_branch_target() as u32;
             match i.flow_control() {
+                FlowControl::UnconditionalBranch if other(to) => {
+                    l.call(to, true)?;
+                    break End::Ret(Some(X::V(RAX)));
+                }
                 FlowControl::Return => break End::Ret(Some(X::V(RAX))),
-                FlowControl::UnconditionalBranch => break End::Jump(index(i.near_branch_target() as u32)?),
+                FlowControl::UnconditionalBranch => break End::Jump(index(to)?),
                 FlowControl::ConditionalBranch => {
                     let c = l.cond(i.condition_code())?;
-                    break End::Branch(c, index(i.near_branch_target() as u32)?, index(next)?);
+                    break End::Branch(c, index(to)?, index(next)?);
                 }
                 _ if leaders.contains(&next) => break End::Jump(index(next)?),
                 _ => at = next,
             }
         };
-        if start == rva {
-            saved = l.pushed.clone();
-        } else if !l.pushed.is_empty() {
-            return Err("saving a register in the middle of the function".into());
+        if matches!(end, End::Ret(_)) && l.frame != 0 {
+            return Err("a stack that is not put back".into());
         }
-        if matches!(end, End::Ret(_)) && !pops.iter().rev().eq(saved.iter()) {
-            return Err("saved registers that are not restored in order".into());
+        for s in end.next() {
+            match frames[s] {
+                None => {
+                    frames[s] = Some(l.frame);
+                    todo.push(s);
+                }
+                Some(f) if f != l.frame => return Err("a stack whose size depends on the way taken".into()),
+                _ => {}
+            }
         }
         hints.extend(l.hints);
-        blocks.push(Block { code: l.code, end });
+        blocks[n] = Some(Block { code: l.code, end });
     }
-    // The entry must come first, and nothing may jump back to it by number.
-    let first = index(rva)?;
-    if first != 0 {
-        return Err("code before its own start".into());
+    let blocks: Vec<Block> = blocks.into_iter().collect::<Option<_>>().ok_or("code that nothing leads to")?;
+    let apart = |a: &(i64, u8), c: &(i64, u8)| a.0 == c.0 || a.0 + a.1 as i64 / 8 <= c.0 || c.0 + c.1 as i64 / 8 <= a.0;
+    if slots.iter().any(|a| slots.iter().any(|c| !apart(a, c))) {
+        return Err("a place on the stack that is used in two ways".into());
     }
     hints.sort();
     hints.dedup();
-    let mut f = Lifted { blocks, width: vec![64; REGS], args: vec![None; 4], ret: None, hints, stray: vec![] };
+    let regs = REGS + slots.len();
+    let more = slots.iter().enumerate().filter(|s| s.1 .0 >= 0x28 && s.1 .0 % 8 == 0);
+    let more: Vec<(Var, usize)> = more.map(|(n, s)| (REGS + n, s.0 as usize / 8 - 1)).collect();
+    let args = vec![None; more.iter().map(|m| m.1 + 1).max().unwrap_or(4)];
+    let mut f =
+        Lifted { blocks, width: vec![64; regs], args, ret: None, hints, tables: vec![], stray: vec![], regs, more };
     f.split()?;
+    if ret < 64 && f.ret.is_some() {
+        f.ret = Some(ret);
+        for bl in &mut f.blocks {
+            if let End::Ret(Some(x)) = &mut bl.end {
+                *x = X::Trunc(ret, b(x.clone()));
+            }
+        }
+    }
     f.polish();
     // Writing one byte of a register keeps the rest of it, so such reads often vanish.
     let (_, uses) = f.counts();
     if f.stray.iter().any(|v| uses.contains_key(v)) {
-        return Err("it uses a register nobody set".into());
+        return Err(NOBODY.into());
     }
+    let mut junk = false;
+    f.each(&mut |x| {
+        junk |= x == X::Junk;
+        x
+    });
+    if junk {
+        return Err("it uses what a call left in a register".into());
+    }
+    for bl in &mut f.blocks {
+        if bl.code.iter().any(|s| matches!(s, St::Zero(x) if !matches!(x, X::K(0, _)))) {
+            return Err("a division of a 128-bit number".into());
+        }
+        bl.code.retain(|s| !matches!(s, St::Zero(_)));
+    }
+    // From here on a table is a variable that nobody sets.
+    let mut tables: Vec<(Var, u32)> = vec![];
+    let first = f.width.len();
+    f.each(&mut |x| {
+        let X::G(at) = x else { return x };
+        let n = tables.iter().position(|t| t.1 == at).unwrap_or_else(|| {
+            tables.push((first + tables.len(), at));
+            tables.len() - 1
+        });
+        X::V(tables[n].0)
+    });
+    if let Some(t) = tables.iter().find(|t| world.exe.table(t.1).is_none()) {
+        return Err(format!("it uses a global variable of the exe (at {:x})", t.1));
+    }
+    f.width.resize(first + tables.len(), 64);
+    f.tables = tables;
     Ok(f)
 }
 
@@ -745,16 +1101,25 @@ fn loads(x: &X) -> bool {
 }
 
 impl St {
+    /// The variable this puts something in.
+    pub fn target(&self) -> Option<Var> {
+        match self {
+            St::Set(v, _) | St::Call(v, ..) => Some(*v),
+            _ => None,
+        }
+    }
     pub fn exprs(&self) -> Vec<&X> {
         match self {
-            St::Set(_, x) => vec![x],
+            St::Set(_, x) | St::Zero(x) => vec![x],
             St::Store(_, a, x) => vec![a, x],
+            St::Call(_, _, a) => a.iter().collect(),
         }
     }
     fn exprs_mut(&mut self) -> Vec<&mut X> {
         match self {
-            St::Set(_, x) => vec![x],
+            St::Set(_, x) | St::Zero(x) => vec![x],
             St::Store(_, a, x) => vec![a, x],
+            St::Call(_, _, a) => a.iter_mut().collect(),
         }
     }
 }
@@ -808,6 +1173,8 @@ impl Lifted {
                             if !l.remove(v) {
                                 continue;
                             }
+                        } else if let St::Call(v, ..) = s {
+                            l.remove(v);
                         }
                         l.extend(s.exprs().into_iter().flat_map(vars));
                     }
@@ -831,6 +1198,8 @@ impl Lifted {
                             dropped = true;
                             continue;
                         }
+                    } else if let St::Call(v, ..) = &s {
+                        l.remove(v);
                     }
                     l.extend(s.exprs().into_iter().flat_map(vars));
                     keep.push(s);
@@ -847,22 +1216,27 @@ impl Lifted {
     #[allow(clippy::needless_range_loop)]
     /// Splits each register into the separate variables that lived in it.
     fn split(&mut self) -> R<()> {
+        let regs = self.regs;
         for round in 0..2 {
             self.sweep();
-            // Definitions: 0..REGS stand for "whatever was there on entry".
-            let mut defs: Vec<Var> = (0..REGS).collect();
+            // Definitions: 0..regs stand for "whatever was there on entry".
+            let mut defs: Vec<Var> = (0..regs).collect();
             let mut ids: HashMap<(usize, usize), usize> = HashMap::new();
+            let mut junk: HashSet<usize> = HashSet::from([RAX]);
             for (i, bl) in self.blocks.iter().enumerate() {
                 for (j, s) in bl.code.iter().enumerate() {
-                    if let St::Set(v, _) = s {
+                    if let Some(v) = s.target() {
+                        if matches!(s, St::Set(RAX, X::Junk)) {
+                            junk.insert(defs.len());
+                        }
                         ids.insert((i, j), defs.len());
-                        defs.push(*v);
+                        defs.push(v);
                     }
                 }
             }
             let n = self.blocks.len();
-            let mut ins: Vec<Vec<BTreeSet<usize>>> = vec![vec![BTreeSet::new(); REGS]; n];
-            (0..REGS).for_each(|v| {
+            let mut ins: Vec<Vec<BTreeSet<usize>>> = vec![vec![BTreeSet::new(); regs]; n];
+            (0..regs).for_each(|v| {
                 ins[0][v].insert(v);
             });
             let mut again = true;
@@ -871,12 +1245,12 @@ impl Lifted {
                 for i in 0..n {
                     let mut out = ins[i].clone();
                     for (j, s) in self.blocks[i].code.iter().enumerate() {
-                        if let St::Set(v, _) = s {
-                            out[*v] = BTreeSet::from([ids[&(i, j)]]);
+                        if let Some(v) = s.target() {
+                            out[v] = BTreeSet::from([ids[&(i, j)]]);
                         }
                     }
                     for s in self.blocks[i].end.next() {
-                        for v in 0..REGS {
+                        for v in 0..regs {
                             let before = ins[s][v].len();
                             ins[s][v].extend(out[v].iter().copied());
                             again |= ins[s][v].len() != before;
@@ -891,8 +1265,11 @@ impl Lifted {
                     if !matches!(self.blocks[i].end, End::Ret(_)) {
                         continue;
                     }
-                    let set = self.blocks[i].code.iter().any(|s| matches!(s, St::Set(RAX, _)));
-                    nothing |= !set && ins[i][RAX].contains(&RAX);
+                    let last = self.blocks[i].code.iter().rposition(|s| matches!(s, St::Set(RAX, _)));
+                    nothing |= match last {
+                        Some(j) => junk.contains(&ids[&(i, j)]),
+                        None => ins[i][RAX].iter().any(|d| junk.contains(d)),
+                    };
                 }
                 if nothing {
                     for bl in &mut self.blocks {
@@ -937,7 +1314,7 @@ impl Lifted {
                         for x in self.blocks[i].code[j].exprs_mut() {
                             rename(x, &now, &mut up);
                         }
-                        if let St::Set(v, _) = &mut self.blocks[i].code[j] {
+                        if let St::Set(v, _) | St::Call(v, ..) = &mut self.blocks[i].code[j] {
                             let d = ids[&(i, j)];
                             now[*v] = BTreeSet::from([d]);
                             if pass == 1 {
@@ -955,12 +1332,15 @@ impl Lifted {
             for bl in &self.blocks {
                 used.extend(bl.code.iter().flat_map(|s| s.exprs()).chain(bl.end.expr()).flat_map(vars));
             }
-            for r in 0..REGS {
+            for r in 0..regs {
                 let v = find(&mut up, r);
                 if v == r && used.contains(&v) {
                     match ARGS.iter().position(|a| *a == r) {
                         Some(k) => self.args[k] = Some(v),
-                        None => self.stray.push(v),
+                        None => match self.more.iter().find(|m| m.0 == r) {
+                            Some(m) => self.args[m.1] = Some(v),
+                            None => self.stray.push(v),
+                        },
                     }
                 }
             }
@@ -972,8 +1352,8 @@ impl Lifted {
         let (mut defs, mut uses) = (HashMap::new(), HashMap::new());
         for bl in &self.blocks {
             for s in &bl.code {
-                if let St::Set(v, _) = s {
-                    *defs.entry(*v).or_default() += 1;
+                if let Some(v) = s.target() {
+                    *defs.entry(v).or_default() += 1;
                 }
             }
             for v in bl.code.iter().flat_map(|s| s.exprs()).chain(bl.end.expr()).flat_map(vars) {
@@ -1064,6 +1444,8 @@ impl Lifted {
             match s {
                 St::Set(u, _) => broken |= reads.contains(u),
                 St::Store(..) => broken |= memory,
+                St::Call(u, ..) => broken |= memory || reads.contains(u),
+                St::Zero(_) => {}
             }
         }
         let n = count(bl.end.expr().into_iter().collect());
@@ -1103,7 +1485,7 @@ impl Lifted {
                     go(c, need, width);
                     go(d, need, width);
                 }
-                X::K(..) => {}
+                X::K(..) | X::G(_) | X::Junk => {}
             }
         }
         // A result whose high half is always zero is a 32-bit result.
@@ -1122,8 +1504,10 @@ impl Lifted {
         }
         for bl in &self.blocks {
             for s in &bl.code {
-                if let St::Set(v, x) = s {
-                    fits[*v] = fits[*v].max(bits(x));
+                match s {
+                    St::Set(v, x) => fits[*v] = fits[*v].max(bits(x)),
+                    St::Call(v, ..) => fits[*v] = 64,
+                    _ => {}
                 }
             }
         }
@@ -1183,6 +1567,7 @@ pub fn width_of(x: &X, width: &[u8]) -> u8 {
         X::K(_, w) | X::Bin(_, w, ..) | X::Trunc(w, _) | X::Load(w, _) | X::Sel(w, ..) => *w,
         X::Ext(_, _, w, _) => *w,
         X::V(v) => width[*v],
+        X::G(_) | X::Junk => 64,
         X::Cmp(..) | X::Both(..) | X::Either(..) => 1,
     }
 }
@@ -1209,6 +1594,24 @@ fn simplify(x: X, width: &[u8]) -> X {
                 let (a, c) = (s(X::Trunc(w, a)), s(X::Trunc(w, c)));
                 s(bin(o, w, a, c))
             }
+            // A division that needs only its own width: `(uint32_t)((uint64_t)a / b)`.
+            X::Bin(o @ (Udiv | Urem | Sdiv | Srem), _, a, c)
+                if matches!((&*a, &*c), (X::Ext(p, f, ..), X::Ext(q, g, ..))
+                    if *p == matches!(o, Sdiv | Srem) && p == q && *f == w && *g == w) =>
+            {
+                let (X::Ext(_, _, _, a), X::Ext(_, _, _, c)) = (*a, *c) else { unreachable!() };
+                X::Bin(o, w, a, c)
+            }
+            // The second byte of two that were put together.
+            X::Bin(Shr, z, a, c) if w == 8 && matches!(*c, X::K(8, _)) => match *a {
+                X::Bin(Or, _, l, h) => {
+                    let part = |x: Box<X>| s(X::Trunc(8, b(s(X::Bin(Shr, z, x, c.clone())))));
+                    s(bin(Or, 8, part(l), part(h)))
+                }
+                X::Ext(_, 16, _, a) => s(X::Trunc(8, b(s(X::Bin(Shr, 16, a, c))))),
+                X::Bin(Shl, _, a, n) if *n == *c => s(X::Trunc(8, a)),
+                a => X::Trunc(8, b(X::Bin(Shr, z, b(a), c))),
+            },
             X::Bin(Shl, _, a, c) if matches!(*c, X::K(n, _) if n < w as u64) => {
                 let a = s(X::Trunc(w, a));
                 s(X::Bin(Shl, w, b(a), c))
@@ -1259,7 +1662,7 @@ fn fold(o: Op, w: u8, a: X, c: X, width: &[u8]) -> X {
         return k(v, w);
     }
     // Constants go right.
-    if matches!(o, Add | Mul | And | Or | Xor) && matches!(a, X::K(..)) {
+    if matches!(o, Add | Mul | MulHi | And | Or | Xor) && matches!(a, X::K(..)) {
         return fold(o, w, c, a, width);
     }
     let all = k(u64::MAX, w);
@@ -1268,6 +1671,26 @@ fn fold(o: Op, w: u8, a: X, c: X, width: &[u8]) -> X {
         (Mul, _, X::K(0, _)) | (And, _, X::K(0, _)) => k(0, w),
         (Mul, a, X::K(1, _)) => a,
         (And, a, c) if c == all => a,
+        (Add, X::G(0), X::K(n, _)) => X::G(n as u32),
+        (Shr, X::Ext(false, f, ..), X::K(n, _)) if n >= f as u64 => k(0, w),
+        // rdx:rax after `cdq` is just rax with its sign.
+        (Or, X::Bin(Shl, _, h, n), X::Ext(false, f, t, x))
+            if matches!((&*h, &*n), (X::Ext(false, g, _, y), X::K(z, _)) if *g == f && *z == f as u64
+                && matches!(&**y, X::Bin(Sar, _, y, q) if *y == x && matches!(**q, X::K(q, _) if q + 1 == f as u64))) =>
+        {
+            X::Ext(true, f, t, x)
+        }
+        // The same trick for 64-bit numbers.
+        (Shr, X::Bin(MulHi, _, x, m), X::K(n, _)) if matches!(*m, X::K(..)) && n < 63 => {
+            let X::K(m, _) = *m else { unreachable!() };
+            let p = 1u128 << (64 + n);
+            let d = p.div_ceil((m as u128).max(1));
+            if d > 1 && d < 1 << 64 && d * m as u128 - p <= 1u128 << n {
+                bin(Udiv, 64, *x, k(d as u64, 64))
+            } else {
+                bin(Shr, w, bin(MulHi, 64, *x, k(m, 64)), k(n, 32))
+            }
+        }
         // Small negative constants read better as subtraction.
         (Add, a, X::K(v, _)) if sext(v, w) < 0 && sext(v, w) > -(1 << 20) => {
             fold(Sub, w, a, k(sext(v, w).unsigned_abs(), w), width)
@@ -1413,7 +1836,7 @@ fn wrong(x: &X) -> Vec<(String, X)> {
             let to = match o {
                 Add => Sub,
                 Sub => Add,
-                Mul => Add,
+                Mul | MulHi => Add,
                 And => Or,
                 Or => And,
                 Xor => Or,
@@ -1468,6 +1891,15 @@ pub fn mutants(f: &Lifted) -> Vec<(String, Lifted)> {
     }
     for (i, bl) in f.blocks.iter().enumerate() {
         for j in 0..bl.code.len() {
+            if let St::Call(_, _, a) = &bl.code[j] {
+                for n in 1..a.len() {
+                    let mut g = f.clone();
+                    if let St::Call(_, _, a) = &mut g.blocks[i].code[j] {
+                        a.swap(n - 1, n);
+                    }
+                    out.push((format!("arguments {n} and {} of a call were swapped", n + 1), g));
+                }
+            }
             if matches!(bl.code[j], St::Store(..)) {
                 let mut g = f.clone();
                 g.blocks[i].code.remove(j);

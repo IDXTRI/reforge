@@ -112,7 +112,14 @@ pub fn print_report(r: &FileReport) {
                 (s, 0) => format!("; the new code stopped on all {s} it was given: {}", u.message),
                 (s, q) => format!("; of those given to the new code, it stopped on {s} and answered {q}"),
             };
-            println!("               old is undefined: {} [{}] x{}{new}", u.what, u.input, u.count);
+            let kind = if u.what.starts_with(engine::OUTSIDE) { "not counted" } else { "old is undefined" };
+            println!("               {kind}: {} [{}] x{}{new}", u.what, u.input, u.count);
+        }
+        if o.small {
+            println!(
+                "               only with whole numbers up to {}: larger ones take the old program too long",
+                engine::SMALL
+            );
         }
         if o.leaks > 0 {
             println!("               old loses memory on {} inputs [{}]", o.leaks, o.leak_input);
