@@ -372,6 +372,8 @@ struct Types<'a> {
     ptr: HashMap<Var, u8>,
     signed: HashSet<Var>,
     signed_elem: HashSet<Var>,
+    /// Numbers with their highest bits set by hand, such as `~n`.
+    wild: HashSet<Var>,
     name: HashMap<Var, String>,
     world: &'a World<'a>,
     /// Buffers are plain bytes, and each access says its own size.
@@ -385,14 +387,13 @@ impl<'a> Types<'a> {
             ptr: HashMap::new(),
             signed: HashSet::new(),
             signed_elem: HashSet::new(),
+            wild: HashSet::new(),
             name: HashMap::new(),
             world,
             bytes,
         };
         let table = |v: &Var| f.tables.iter().any(|t| t.0 == *v);
-        if bytes && !f.tables.is_empty() {
-            return Err("a table read in several sizes".into());
-        }
+        let local = |v: &Var| f.local.is_some_and(|l| l.0 == *v);
         let mut spots: Vec<(u8, X)> = vec![];
         let mut stores: Vec<(u8, X)> = vec![];
         t.all(&mut |x| {
@@ -418,7 +419,8 @@ impl<'a> Types<'a> {
             }
         }
         if bytes {
-            spots.iter_mut().chain(&mut stores).for_each(|s| s.0 = 1);
+            let fixed = |a: &X| vars(a).iter().any(table);
+            spots.iter_mut().chain(&mut stores).filter(|s| !fixed(&s.1)).for_each(|s| s.0 = 1);
         }
         // Counters start from a constant; a pointer never does.
         let mut counters = HashSet::new();
@@ -439,7 +441,7 @@ impl<'a> Types<'a> {
                     _ => None,
                 })
                 .collect();
-            c.sort_by_key(|v| (!table(v), !f.args.contains(&Some(*v))));
+            c.sort_by_key(|v| (!table(v) && !local(v), !f.args.contains(&Some(*v))));
             let Some(p) = c.first() else { return Err("an address this tool cannot explain".into()) };
             // The widest access is the element; a narrower read takes its low part.
             let e = t.ptr.entry(*p).or_insert(*w);
@@ -496,6 +498,9 @@ impl<'a> Types<'a> {
         }
         if stores.iter().any(|(_, a)| t.base(a).is_some_and(|v| table(&v))) {
             return Err("it writes into constant data".into());
+        }
+        if f.local.is_some_and(|v| !t.ptr.contains_key(&v.0)) {
+            return Err("the address of a local variable used as a number".into());
         }
         if f.tables.iter().any(|v| !t.ptr.contains_key(&v.0)) {
             return Err("the address of a table used as a number".into());
@@ -580,6 +585,28 @@ impl<'a> Types<'a> {
                 } else {
                     self.signed.insert(v)
                 };
+            }
+        }
+        // An index that counts down goes below zero, which an unsigned type would hide.
+        let mut index: HashSet<Var> = HashSet::new();
+        self.all(&mut |x| {
+            visit(x, &mut |x| {
+                let mut ts = vec![];
+                if let X::Load(_, a) = x {
+                    terms(a, 1, &mut ts);
+                }
+                index.extend(ts.iter().filter_map(|t| if let X::V(v) = t.1 { Some(v) } else { None }));
+            })
+        });
+        for s in self.f.blocks.iter().flat_map(|b| &b.code) {
+            if let St::Set(v, X::Bin(Op::Xor, 64, _, m)) = s {
+                if matches!(**m, X::K(m, _) if m >> 48 != 0) {
+                    self.wild.insert(*v);
+                }
+            }
+            let St::Set(v, X::Bin(Op::Sub, 64, a, _)) = s else { continue };
+            if index.contains(v) && **a == X::V(*v) && !self.ptr.contains_key(v) {
+                self.signed.insert(*v);
             }
         }
         // Pointers into the same buffer agree on its elements.
@@ -692,7 +719,7 @@ impl Types<'_> {
     /// `p[i]`, `*p`
     fn spot(&self, w: u8, a: &X) -> R<(String, bool)> {
         let p = self.base(a).ok_or("an address this tool cannot explain")?;
-        if self.bytes && w > 8 {
+        if self.bytes && w > 8 && self.ptr[&p] == 1 {
             let at = self.pointer(a, 1)?;
             let at = if at.contains(' ') { format!("({at})") } else { at };
             return Ok((format!("*(any{w} *){at}"), false));
@@ -710,7 +737,7 @@ impl Types<'_> {
         let s = match (ts.is_empty(), k / n) {
             (true, 0) => format!("*{name}"),
             (true, k) => format!("{name}[{k}]"),
-            (false, k) => format!("{name}[{}]", self.ex(&build(&ts, k))?.s),
+            (false, k) => format!("{name}[{}]", self.index(&ts, k, n)?.s),
         };
         Ok((s, self.signed_elem.contains(&p)))
     }
@@ -731,8 +758,202 @@ impl Types<'_> {
             (true, 0) => name,
             (true, k) if k < 0 => format!("{name} - {}", -k),
             (true, k) => format!("{name} + {k}"),
-            (false, k) => format!("{name} + {}", self.ex(&build(&ts, k))?.at(13)),
+            (false, k) => format!("{name} + {}", self.index(&ts, k, n)?.at(13)),
         })
+    }
+
+    /// `ts` and `k` count elements of `n` bytes.
+    fn index(&self, ts: &[(i64, X)], k: i64, n: i64) -> R<E> {
+        let x = build(ts, k);
+        if n > 1 && ts.iter().any(|t| matches!(t.1, X::V(v) if self.wild.contains(&v))) {
+            // The address is only right because the product wraps around.
+            let all = X::Bin(Op::Mul, 64, Box::new(x), Box::new(X::K(n as u64, 64)));
+            let e = self.signed(&all, 64)?;
+            return Ok(E { s: format!("{} / {n}", e.at(13)), prec: 13, ..e });
+        }
+        // Signed numbers give a signed index: `(int64_t)a2 - 1`.
+        let wide = |x: &X| matches!(x, X::Ext(true, 0..=32, 64, _));
+        if !ts.is_empty() && ts.iter().all(|t| wide(&t.1)) && ts[0].0 > 0 {
+            let mut s = String::new();
+            for (n, (c, x)) in ts.iter().enumerate() {
+                let X::Ext(_, from, _, x) = x else { unreachable!() };
+                let one = self.signed(x, *from)?;
+                let one = if ts.len() == 1 && *c == 1 && k == 0 { one } else { one.cast(64, true) };
+                let times = if c.abs() == 1 { String::new() } else { format!(" * {}", c.abs()) };
+                s += match (n, *c < 0) {
+                    (0, _) => "",
+                    (_, false) => " + ",
+                    (_, true) => " - ",
+                };
+                s += &(one.at(if times.is_empty() { 12 } else { 13 }) + &times);
+            }
+            if k != 0 {
+                s += &format!(" {} {}", if k < 0 { '-' } else { '+' }, k.abs());
+            }
+            return Ok(E { s, prec: 12, w: 64, signed: true, plain: false, literal: false });
+        }
+        if ts.iter().any(|t| t.0 < 0) {
+            return self.signed(&x, 64);
+        }
+        self.ex(&x)
+    }
+
+    /// What is known about an address: the variable it was made from, how far from there if that
+    /// is fixed, and otherwise the size of the steps.
+    fn place(&self, a: &X, depth: u8) -> Option<(Var, Option<i64>, i64)> {
+        let mut ts = vec![];
+        let k = terms(a, 1, &mut ts);
+        let p = self.base(a)?;
+        ts.retain(|t| *t != (1, X::V(p)));
+        let step = ts.iter().map(|t| t.0.abs()).min().unwrap_or(0);
+        let here = if ts.is_empty() { Some(k) } else { None };
+        if self.f.args.contains(&Some(p)) && !self.f.blocks.iter().any(|b| b.code.iter().any(|s| s.target() == Some(p)))
+        {
+            return Some((p, here, step));
+        }
+        let mut from: Option<(Var, Option<i64>, i64)> = None;
+        let mut walk = 0;
+        let mut many = 0;
+        for s in self.f.blocks.iter().flat_map(|b| &b.code) {
+            let St::Set(v, x) = s else { continue };
+            if *v != p {
+                continue;
+            }
+            if self.base(x) == Some(p) {
+                let mut ts = vec![];
+                walk = terms(x, 1, &mut ts).abs().max(1);
+            } else {
+                from = if depth == 0 { None } else { self.place(x, depth - 1) };
+                many += 1;
+            }
+        }
+        if self.f.args.contains(&Some(p)) {
+            return Some((p, if walk == 0 { here } else { None }, step.max(walk)));
+        }
+        let (v, at, s) = from?;
+        let fixed = at.zip(here).map(|(a, h)| a + h).filter(|_| many == 1 && walk == 0);
+        Some((v, fixed, [step, walk, s].into_iter().max().unwrap()))
+    }
+
+    /// The furthest that this address can be from `v`.
+    fn most(&self, a: &X, v: Var) -> Option<i64> {
+        let mut ts = vec![];
+        let mut far = terms(a, 1, &mut ts);
+        for (n, x) in ts.iter().filter(|t| **t != (1, X::V(v))) {
+            far += n * self.top(x, 3).filter(|_| *n > 0)?;
+        }
+        Some(far)
+    }
+
+    /// The last value of a variable that counts from a constant up to a constant.
+    fn counter(&self, v: Var) -> Option<i64> {
+        let mut up = false;
+        for s in self.f.blocks.iter().flat_map(|b| &b.code).filter(|s| s.target() == Some(v)) {
+            match s {
+                St::Set(_, X::K(..)) => {}
+                St::Set(_, X::Bin(Op::Add, _, a, n)) if **a == X::V(v) && matches!(**n, X::K(..)) => up = true,
+                _ => return None,
+            }
+        }
+        let mut end = None;
+        self.all(&mut |x| {
+            visit(x, &mut |x| {
+                if let X::Cmp(c, _, a, m) = x {
+                    if let (true, X::K(m, _)) = (**a == X::V(v), &**m) {
+                        let past = !matches!(c, Cc::Ule | Cc::Ugt | Cc::Sle | Cc::Sgt);
+                        end = Some(*m as i64 - past as i64).filter(|m| *m < 4096);
+                    }
+                }
+            })
+        });
+        end.filter(|_| up)
+    }
+
+    /// The largest value of a number, when it is small whatever the input.
+    fn top(&self, x: &X, depth: u8) -> Option<i64> {
+        match x {
+            X::K(v, _) if *v < 4096 => Some(*v as i64),
+            X::Ext(false, 8, _, _) | X::Load(8, _) => Some(255),
+            X::Ext(false, _, _, x) => self.top(x, depth),
+            X::Bin(Op::And, _, _, m) => match **m {
+                X::K(m, _) if m < 4096 => Some(m as i64),
+                _ => None,
+            },
+            X::V(v) if self.counter(*v).is_some() => self.counter(*v),
+            X::V(v) if depth > 0 && !self.f.args.contains(&Some(*v)) => {
+                let set = self.f.blocks.iter().flat_map(|b| &b.code).filter(|s| s.target() == Some(*v));
+                set.map(|s| if let St::Set(_, x) = s { self.top(x, depth - 1) } else { None })
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter()
+                    .max()
+            }
+            _ => None,
+        }
+    }
+
+    /// For a pointer parameter `v`: the bytes it surely uses at fixed places, and the size of the
+    /// steps through it when there are any.
+    /// Numbers that are used as they are to index it come last.
+    fn reach(&self, v: Var) -> (i64, i64, BTreeSet<Var>) {
+        let (mut far, mut step, mut direct) = (0, 0, BTreeSet::new());
+        let mut compared = HashSet::new();
+        self.all(&mut |x| {
+            visit(x, &mut |x| {
+                if let X::Cmp(..) = x {
+                    compared.extend(vars(x));
+                }
+            })
+        });
+        let set: HashSet<Var> = self.f.blocks.iter().flat_map(|b| &b.code).filter_map(|s| s.target()).collect();
+        let free = |v: &Var| self.f.args.contains(&Some(*v)) && !set.contains(v) && !compared.contains(v);
+        let single = |a: &X| {
+            let mut ts = vec![];
+            let k = terms(a, 1, &mut ts);
+            ts.retain(|t| *t != (1, X::V(v)));
+            match ts.as_slice() {
+                [(_, X::V(u))] if free(u) && k >= 0 => Some((*u, k)),
+                [(_, X::Ext(false, _, _, u))] if k >= 0 => match **u {
+                    X::V(u) if free(&u) => Some((u, k)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let mut add = |a: &X, n: i64| match self.place(a, 4) {
+            Some((u, None, s)) if u == v && self.base(a) == Some(v) && single(a).is_some() => {
+                let (u, k) = single(a).unwrap();
+                direct.insert(u);
+                far = far.max(k + s * INDEX + n);
+            }
+            Some((u, Some(at), _)) if u == v => far = far.max(at + n),
+            // An index that cannot be more than, say, 255 tells the size as well.
+            Some((u, None, s)) if u == v && self.base(a) == Some(v) && self.most(a, v).is_some() => {
+                far = far.max(self.most(a, v).unwrap() + s.min(n));
+            }
+            Some((u, None, s)) if u == v => step = step.max(s.max(1)),
+            _ => {}
+        };
+        self.all(&mut |x| {
+            visit(x, &mut |x| {
+                if let X::Load(w, a) = x {
+                    add(a, *w as i64 / 8);
+                }
+            })
+        });
+        for s in self.f.blocks.iter().flat_map(|b| &b.code) {
+            match s {
+                St::Store(w, a, _) => add(a, *w as i64 / 8),
+                St::Call(_, to, args) => {
+                    for (x, n) in args.iter().zip(&self.world.known[to].reach) {
+                        if let Some(n) = n {
+                            add(x, *n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (far, step, direct)
     }
 
     fn signed(&self, x: &X, w: u8) -> R<E> {
@@ -909,7 +1130,7 @@ impl Types<'_> {
             }
             Shl => {
                 let x = self.ex(a)?.force(w);
-                self.small(made(format!("{} << {}", x.at(12), self.count(b)?), 11, false, true), w)
+                self.small(made(format!("{} << {}", x.at(13), self.count(b)?), 11, false, true), w)
             }
             Shr => {
                 let mut x = self.ex(a)?;
@@ -917,7 +1138,7 @@ impl Types<'_> {
                     x = x.cast(w, false);
                 }
                 let (sg, pl) = (x.signed, x.plain);
-                made(format!("{} >> {}", x.at(12), self.count(b)?), 11, sg, pl)
+                made(format!("{} >> {}", x.at(13), self.count(b)?), 11, sg, pl)
             }
             Sar => made(format!("{} >> {}", self.signed(a, w)?.at(12), self.count(b)?), 11, true, false),
             Udiv | Urem => {
@@ -1170,8 +1391,23 @@ fn sign(o: Op) -> &'static str {
 /// `words` replaces the guessed `reforge:` line when given.
 pub fn emit(f: &Lifted, name: &str, words: Option<&str>, world: &World) -> R<(String, Sig)> {
     // Buffers with one kind of element read best; the rest are bytes with casts.
-    emit_as(f, name, words, world, false).or_else(|e| emit_as(f, name, words, world, true).map_err(|_| e))
+    let either = |f| {
+        emit_as(f, name, words, world, false)
+            .or_else(|e| emit_as(f, name, words, world, true).map_err(|new| if new == ADDRESS { new } else { e }))
+    };
+    let r = either(f);
+    if !matches!(&r, Err(e) if e == ADDRESS) {
+        return r;
+    }
+    let mut g = f.clone();
+    g.no_result();
+    let (text, sig) = either(&g)?;
+    Ok((format!("/* It also leaves an address in rax, which nothing here checks. */\n{text}"), sig))
 }
+
+/// A number that is used as an index without any check is tried up to this.
+const INDEX: i64 = 7;
+const ADDRESS: &str = "it returns an address";
 
 /// `static const` lines for the tables a function reads.
 fn tables(t: &Types) -> R<String> {
@@ -1216,11 +1452,18 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
     let shape = Shape::new(f)?;
     let body = shape.whole()?;
     let mut t = Types::new(f, world, bytes)?;
+    let mut leaves = f.blocks.iter().filter_map(|b| if let End::Ret(Some(x)) = &b.end { Some(x) } else { None });
+    if leaves.any(|x| t.base(x).is_some()) {
+        return Err(ADDRESS.into());
+    }
     let mut used = HashSet::new();
     t.all(&mut |x| used.extend(vars(x)));
 
     for (v, at) in &f.tables {
         t.name.insert(*v, format!("table_{at:x}"));
+    }
+    if let Some((v, _)) = f.local {
+        t.name.insert(v, "local".into());
     }
     for (i, a) in f.args.iter().enumerate() {
         if let Some(v) = a {
@@ -1231,7 +1474,11 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
     fn names(v: &[S], used: &HashSet<Var>, out: &mut Vec<Var>) {
         for s in v {
             match s {
-                S::Code(c) => out.extend(c.iter().filter_map(|s| s.target()).filter(|v| used.contains(v))),
+                S::Code(c) => out.extend(c.iter().filter_map(|s| match s {
+                    // The result of a call only needs a name when somebody reads it.
+                    St::Call(v, ..) if !used.contains(v) => None,
+                    s => s.target(),
+                })),
                 S::If(_, a, b) => {
                     names(a, used, out);
                     names(b, used, out);
@@ -1310,6 +1557,31 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
     }
     p.body(rest, 1)?;
     let mut code = std::mem::take(&mut p.out);
+    // `t = f(x); return t;` says no more than `return f(x);`.
+    let lines: Vec<&str> = code.lines().collect();
+    let mut short = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let call = lines[i].split_once(" = f_").and_then(|(to, rest)| {
+            let name = to.split(' ').next_back()?;
+            let next = lines.get(i + 1)?;
+            let pad = &next[..next.len() - next.trim_start().len()];
+            let once = code.split(|c: char| !c.is_alphanumeric()).filter(|w| *w == name).count() == 2;
+            (once && next.trim_start() == format!("return {name};")).then(|| format!("{pad}return f_{rest}\n"))
+        });
+        match call {
+            Some(l) => {
+                short += &l;
+                i += 2;
+            }
+            None => {
+                short += lines[i];
+                short.push('\n');
+                i += 1;
+            }
+        }
+    }
+    code = short;
     if let Some(s) = code.strip_suffix("    return;\n") {
         code = s.into();
     }
@@ -1327,11 +1599,14 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
     };
     let mut params = vec![];
     let mut types = vec![];
+    let mut reach = vec![];
+    let mut indexes = BTreeSet::new();
     let mut guess = vec![];
     for (i, a) in f.args.iter().enumerate() {
         let n = format!("a{}", i + 1);
         match a {
             None => {
+                reach.push(None);
                 types.push(("uint32_t ".to_string(), None));
                 params.push(format!("uint32_t {n}"));
             }
@@ -1341,25 +1616,42 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
                     let c = if written { "" } else { "const " };
                     types.push((format!("{c}{}", p.t.ty(*v)), Some(*w)));
                     params.push(format!("{c}{}{n}", p.t.ty(*v)));
-                    let next = f.args.get(i + 1).copied().flatten();
-                    let counted = next.is_some_and(|q| !p.t.ptr.contains_key(&q) && f.width[q] >= 32);
-                    guess.push(if counted {
-                        format!("{n}[a{}]", i + 2)
-                    } else if *w == 1 {
-                        format!("{n}:str")
-                    } else {
-                        format!("{n}[1]")
+                    // How long is it? The next number says, or the furthest place it uses.
+                    let (far, step, direct) = p.t.reach(*v);
+                    indexes.extend(direct);
+                    let far = (far + *w as i64 - 1) / *w as i64;
+                    let is_ptr = |a: &Option<Var>| a.is_some_and(|q| p.t.ptr.contains_key(&q));
+                    let count = (i + 1..f.args.len()).find(|n| !is_ptr(&f.args[*n]));
+                    let count = count.filter(|n| f.args[*n].is_some_and(|q| f.width[q] >= 32));
+                    let each = (step / *w as i64).clamp(1, 64);
+                    guess.push(match count {
+                        Some(c) if step > 0 || far <= 1 => {
+                            let times = if each > 1 { format!("*{each}") } else { String::new() };
+                            format!("{n}[a{}{times}]", c + 1)
+                        }
+                        _ if step > 0 && *w == 1 && far <= 1 => format!("{n}:str"),
+                        _ => format!("{n}[{}]", far.max(1)),
                     });
+                    reach.push(Some(far * *w as i64));
                 } else {
+                    reach.push(None);
                     types.push((p.t.ty(*v), None));
                     params.push(format!("{}{n}", p.t.ty(*v)));
                 }
             }
         }
     }
+    for (i, _) in f.args.iter().enumerate().filter(|a| a.1.is_some_and(|v| indexes.contains(&v))) {
+        guess.push(format!("a{}:0..{INDEX}", i + 1));
+    }
     // Local pointers into read-only parameters are read-only too.
     let konst = |v: Var| !writes(origin(&p.t, f, Some(v)));
     let mut head = tables(&p.t)?;
+    if let Some((v, size)) = f.local {
+        let w = p.t.ptr[&v];
+        let ty = int(w * 8, p.t.signed_elem.contains(&v));
+        head += &format!("    _Alignas(16) {ty} local[{}];\n", size.div_ceil(w as u32));
+    }
     for v in &top {
         let c = if p.t.ptr.contains_key(v) && konst(*v) { "const " } else { "" };
         head += &format!("    {c}{}{};\n", p.t.ty(*v), p.t.var(*v));
@@ -1376,7 +1668,7 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
     let note = if words.is_empty() { String::new() } else { format!("/* reforge: {words} */\n") };
     let params = if params.is_empty() { "void".into() } else { params.join(", ") };
     let args = f.args.iter().map(|a| a.map(|v| f.width[v])).collect();
-    let sig = Sig { name: name.into(), args, ret: f.ret, types };
+    let sig = Sig { name: name.into(), args, ret: f.ret, types, reach };
     Ok((format!("{note}{ret} {name}({params})\n{{\n{head}{code}}}\n"), sig))
 }
 

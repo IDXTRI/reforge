@@ -901,6 +901,33 @@ struct Recovered {
     ran: Vec<(usize, Job, crate::lift::Lifted)>,
 }
 
+/// The same C, reading its tables from the exe in memory, for inputs beyond their guessed end.
+/// Built without checks: out there an address may wrap around, as it does for the processor.
+fn whole_build(t: &Tools, dir: &Path, stem: &str, text: &str, names: &[String]) -> Result<Option<String>, String> {
+    let mut out = String::from("__declspec(dllexport) const unsigned char *rf_image;\n");
+    let mut inside = false;
+    let mut any = false;
+    for l in text.lines() {
+        let head = l.strip_prefix("    static const ").and_then(|l| l.split_once(" table_"));
+        if let Some((ty, (at, _))) = head.and_then(|(ty, l)| Some((ty, l.split_once('[')?))) {
+            out += &format!("    const {ty} *const table_{at} = (const {ty} *)(rf_image + 0x{at});\n");
+            inside = !l.ends_with("};");
+            any = true;
+        } else if inside {
+            inside = l != "    };";
+        } else {
+            out += l;
+            out.push('\n');
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let file = dir.join(format!("{stem}_whole.c"));
+    std::fs::write(&file, out).map_err(|e| e.to_string())?;
+    Ok(Some(build_c(t, dir, &format!("{stem}_whole"), &file, names, &Program::default())?[1].clone()))
+}
+
 fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &Options) -> Result<Recovered, String> {
     use crate::{emit_c, lift};
     let clock = std::time::Instant::now();
@@ -962,7 +989,10 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
                 Ok((emit_c::emit(&l, &name, words.map(|s| s.as_str()), &world)?, l))
             });
             match r {
-                Ok(((text, sig), l)) => {
+                Ok(((text, sig), mut l)) => {
+                    if sig.ret.is_none() {
+                        l.no_result();
+                    }
                     if world.known.insert(rva, sig.clone()).is_none_or(|old| old == sig) {
                         c = Ok((text, l));
                         break;
@@ -1011,6 +1041,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         let mut jobs = vec![];
         let mut owners = vec![];
         let dlls = build_c(t, &dir, &format!("{stem}_recovered"), &file, &names, &Program::default())?;
+        let whole = whole_build(t, &dir, &stem, &text, &names)?;
         runtime(t, &dir)?;
         t.clang(&dir, &["-shared", "rf_rt.o", "-o", "rf_rt.dll"])?;
         for f in &prog.functions {
@@ -1037,6 +1068,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
                     checked: dlls[0].clone(),
                     plain: dlls[1].clone(),
                     index: names.iter().position(|n| n == &f.name).unwrap(),
+                    whole: whole.clone(),
                 },
                 params,
                 ret: Ret::Number(f.ret.clone()),
@@ -1118,9 +1150,10 @@ pub fn plant_exe(
     std::fs::write(&file, src).map_err(|e| e.to_string())?;
     let names: Vec<String> = (0..jobs.len()).map(|i| format!("m{i}")).collect();
     let dlls = build_c(t, &dir, "planted", &file, &names, &Program::default())?;
+    let whole = whole_build(t, &dir, "planted", &std::fs::read_to_string(&file).map_err(|e| e.to_string())?, &names)?;
     let (at, mut jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
     for (i, j) in jobs.iter_mut().enumerate() {
-        j.new = New::C { checked: dlls[0].clone(), plain: dlls[1].clone(), index: i };
+        j.new = New::C { checked: dlls[0].clone(), plain: dlls[1].clone(), index: i, whole: whole.clone() };
     }
     for (i, r) in at.into_iter().zip(engine::run_all(&jobs, &dir)) {
         verdict(&mut out[i], r);

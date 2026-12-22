@@ -751,7 +751,7 @@ fn apart(args: &[Expr], f: &Function, pl: &FnPlan, caller: &Function) -> bool {
 pub fn measure(p: &mut Program) {
     fn konst(e: &Expr) -> Option<i128> {
         match &e.k {
-            Ek::Int(n) => Some(*n as i128),
+            Ek::Int(n) => Some(*n),
             Ek::Cast(_, x) => konst(x),
             Ek::Bin(op, a, b) => {
                 let (a, b) = (konst(a)?, konst(b)?);

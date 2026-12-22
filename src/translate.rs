@@ -2434,8 +2434,7 @@ impl<'a> Tr<'a> {
             _ => {
                 let chars = v.clone().cast(RT::Raw(Box::new(RT::Int(IntTy::new(8, true)))));
                 let s = RE::Call("std::ffi::CStr::from_ptr".into(), vec![chars]);
-                let n = s.method("to_bytes_with_nul", vec![]).method("len", vec![]);
-                n
+                s.method("to_bytes_with_nul", vec![]).method("len", vec![])
             }
         };
         let null = v.clone().method("is_null", vec![]);

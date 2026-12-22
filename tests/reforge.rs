@@ -167,11 +167,31 @@ fn planted_mistakes_are_found() {
 fn an_exe_becomes_c_again() {
     let exe = lost("lost");
     let (code, text) = reforge("lost", &["recover", &exe, "--cases", "3000"]);
-    assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 11, 2), "{text}");
+    assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 13, 0), "{text}");
     // From there it can go on to Rust.
     let c = out("lost").join("lost").join("lost_recovered.c");
     let (code, text) = reforge("lost", &["check", c.to_str().unwrap(), "--cases", "3000"]);
-    assert_eq!((code, count(&text, "matches")), (0, 11), "{text}");
+    assert_eq!((code, count(&text, "matches")), (0, 13), "{text}");
+}
+
+#[test]
+fn calls_tables_and_stacks_come_back() {
+    let d = out("deeper");
+    let build = |c: &str, name: &str, level: &str| {
+        let exe = d.join(format!("{name}{level}.exe"));
+        let (code, text) = reforge("deeper", &["build", c, "-o", exe.to_str().unwrap(), "--exe", level]);
+        assert_eq!(code, 0, "{text}");
+        exe.to_str().unwrap().to_string()
+    };
+    for level in ["O1", "O2"] {
+        let exe = build("samples/deeper.c", "deeper", level);
+        let (code, text) = reforge("deeper", &["recover", &exe, "--cases", "2000"]);
+        assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 14, 0), "{text}");
+    }
+    // The heart of BLAKE3, from machine code. One function takes an array of pointers, one is ours.
+    let exe = build("samples/blake3/as_exe.c", "blake3", "O1");
+    let (code, text) = reforge("deeper", &["recover", &exe, "--cases", "500"]);
+    assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 2, 2), "{text}");
 }
 
 #[test]
@@ -179,7 +199,7 @@ fn wrong_recoveries_are_found() {
     let exe = lost("lost-plant");
     let (code, text) = reforge("lost-plant", &["plant", &exe]);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("127 mistakes planted, 119 caught"), "{text}");
+    assert!(text.contains("207 mistakes planted, 190 caught"), "{text}");
 }
 
 #[test]

@@ -32,6 +32,9 @@ pub enum New {
         checked: String,
         plain: String,
         index: usize,
+        /// The same C, but its tables are read from the exe itself: the end of a table is a
+        /// guess, and this settles what happens beyond it.
+        whole: Option<String>,
     },
     None,
 }
@@ -411,6 +414,8 @@ struct Rig {
     plain: Option<Lib>,
     fast: Option<Lib>,
     new: Option<Lib>,
+    /// The new version with its tables read from the exe.
+    whole: Option<Lib>,
     arenas: Vec<Arena>,
     /// What each global variable holds before the program runs.
     starts: Vec<Option<Vec<u8>>>,
@@ -1398,6 +1403,7 @@ enum Turn {
 }
 
 fn work(job: Job, out: String) -> Result<Outcome, String> {
+    let mut image = std::ptr::null_mut();
     let (checked, plain, fast) = match &job.old {
         Old::Builds { checked, plain, fast, index } => {
             (Lib::c(checked, *index)?, Some(Lib::c(plain, *index)?), Some(Lib::c(fast, *index)?))
@@ -1406,6 +1412,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             let rt = load(runtime, 0)?;
             // DONT_RESOLVE_DLL_REFERENCES: map and relocate the exe without starting it.
             let exe = load(path, 1)?;
+            image = exe;
             (Lib::new(rt, rt, unsafe { exe.byte_add(*rva as usize) })?, None, None)
         }
     };
@@ -1416,6 +1423,14 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
         }
         New::C { checked, index, .. } => Some(Lib::c(checked, *index)?),
         New::None => None,
+    };
+    let whole = match &job.new {
+        New::C { whole: Some(path), index, .. } => {
+            let l = Lib::c(path, *index)?;
+            unsafe { *(symbol(l.lib, "rf_image")? as *mut *mut c_void) = image };
+            Some(l)
+        }
+        _ => None,
     };
     // Branches are counted in a build without the sanitizer, which adds its own.
     let cover = match (&job.new, &plain) {
@@ -1435,7 +1450,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             Some(b)
         })
         .collect();
-    let rig = Rig { job, checked, plain, fast, new, arenas, starts };
+    let rig = Rig { job, checked, plain, fast, new, whole, arenas, starts };
     let started = Instant::now();
 
     // The watchdog: if one call of the new version takes too long, report that and leave.
@@ -1460,6 +1475,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             plain: None,
             fast: None,
             new: None,
+            whole: None,
             arenas: vec![],
             starts: vec![],
         };
@@ -1496,9 +1512,14 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
         Some(r)
     };
 
-    // The end of a table in an exe is a guess, so going past it proves nothing.
-    let guessed = matches!(rig.job.old, Old::Exe { .. });
-    let outside = |r: &Ran| guessed && matches!(r, Ran::Trap(m) if m == trap_name(18));
+    // Past the guessed end of a table, the version that reads the exe's own memory answers.
+    let beyond = |c: &Case, r: &Ran| -> Option<Ran> {
+        let whole = rig.whole.as_ref().filter(|_| matches!(r, Ran::Trap(m) if m == trap_name(18)))?;
+        SINCE.store(started.elapsed().as_millis() as u64 + 1, Ordering::SeqCst);
+        let r = rig.run(whole, c, false, true);
+        SINCE.store(0, Ordering::SeqCst);
+        Some(r)
+    };
     let mut o = Outcome { small: rig.job.small, ..Default::default() };
     let mut rng = Rng(rig.job.seed | 1);
     let mut good: Vec<Case> = vec![];
@@ -1567,7 +1588,8 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     o.agreed += 1;
                     continue;
                 }
-                if outside(&got) {
+                let more = beyond(&c, &got);
+                if matches!(&more, Some(Ran::Fine(g, l)) if want.is(g) && *l <= leaks) {
                     let what = format!("{OUTSIDE}, whose end is only a guess");
                     let k = o.undefined.iter().position(|u| u.what == what).unwrap_or_else(|| {
                         let input = rig.show(&c);
@@ -1580,6 +1602,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     o.undefined[k].message = trap_name(18).into();
                     continue;
                 }
+                let got = more.unwrap_or(got);
                 // Keep what was found, in case a smaller input takes the old program too long.
                 let found = |c: &Case, want: &Seen, got: &Ran| {
                     let (old, new) = match got {
@@ -1595,9 +1618,8 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     c
                 } else {
                     rig.shrink(c, &|c| match old_run(c, &o) {
-                        Ran::Fine(want, leaks) => match new_run(c, &o, true) {
+                        Ran::Fine(want, leaks) => match new_run(c, &o, true).map(|r| beyond(c, &r).unwrap_or(r)) {
                             Some(Ran::Fine(g, l)) => !want.is(&g) || l > leaks,
-                            Some(g) if outside(&g) => false,
                             _ => true,
                         },
                         _ => false,
@@ -1606,7 +1628,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                 let Ran::Fine(want, _) = old_run(&small, &o) else {
                     return Err("an input stopped being repeatable".into());
                 };
-                let Some(got) = new_run(&small, &o, true) else { break };
+                let Some(got) = new_run(&small, &o, true).map(|r| beyond(&small, &r).unwrap_or(r)) else { break };
                 o.differs = found(&small, &want, &got);
                 break;
             }
@@ -1640,7 +1662,9 @@ const ENDLESS: &str = "the old program never finishes";
 /// Like `run_once`, and again with small numbers when an exe takes too long on others.
 fn run_one(me: &std::path::Path, job: &Job, dir: &std::path::Path, i: usize) -> Outcome {
     let o = run_once(me, job, dir, i);
-    if !o.error.as_ref().is_some_and(|e| e.starts_with(ENDLESS)) {
+    // The recovered C is compiled with every check on, so it may just be slower than the exe.
+    let new = matches!(job.old, Old::Exe { .. }) && o.differs.as_ref().is_some_and(|d| d.new == "never finishes");
+    if job.small || !new && !o.error.as_ref().is_some_and(|e| e.starts_with(ENDLESS)) {
         return o;
     }
     let mut job = job.clone();

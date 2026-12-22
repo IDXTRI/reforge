@@ -116,10 +116,7 @@ pub fn print_report(r: &FileReport) {
             println!("               {kind}: {} [{}] x{}{new}", u.what, u.input, u.count);
         }
         if o.small {
-            println!(
-                "               only with whole numbers up to {}: larger ones take the old program too long",
-                engine::SMALL
-            );
+            println!("               only with whole numbers up to {}: larger ones take too long", engine::SMALL);
         }
         if o.leaks > 0 {
             println!("               old loses memory on {} inputs [{}]", o.leaks, o.leak_input);
