@@ -304,14 +304,20 @@ pub fn split_rust(src: &str) -> BTreeMap<String, String> {
     m
 }
 
+/// Spelled out, so that a rustfmt.toml nearby cannot change what we write.
+const STYLE: &str = "max_width=100,use_small_heuristics=Default";
+
 pub fn format_rust(t: &Tools, dir: &Path, name: &str, src: &str) -> String {
     let p = dir.join(name);
     if std::fs::write(&p, src).is_err() {
         return src.into();
     }
     let fmt = t.rustc.with_file_name("rustfmt.exe");
-    let ok =
-        std::process::Command::new(fmt).args(["--edition", "2021"]).arg(&p).output().is_ok_and(|o| o.status.success());
+    let ok = std::process::Command::new(fmt)
+        .args(["--edition", "2021", "--config", STYLE])
+        .arg(&p)
+        .output()
+        .is_ok_and(|o| o.status.success());
     let text = std::fs::read_to_string(&p).unwrap_or_default().replace("\r\n", "\n");
     if ok {
         text

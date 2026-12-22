@@ -34,7 +34,7 @@ Measured on 22 December 2026 with clang 19.1.5 and Rust 1.98.1 on Windows 11. Th
 | Exe to C, our sample exe | 13 | 11 | 0 | 2 |
 | Exe to C, random programs | 1,112 | 829 | 0 | 283 |
 
-- **Unsafe Rust:** 3 of the 47 sample functions that were translated still use `unsafe` (48 of 483 lines).
+- **Unsafe Rust:** 3 of the 47 sample functions that were translated still use `unsafe` (48 of 502 lines).
 - **The 10 unchecked samples:** 7 are refused on purpose (`samples/hard.c`), and 3 have memory mistakes that the Rust compiler itself rejects.
 - **The 283 unchecked random exe functions:** 279 are refused with a reason. The other 4 have no input with a defined answer.
 - The random programs use only C that REFORGE supports, so they test whether its translations are right. They don't show how much real-world C it can handle.
