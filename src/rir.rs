@@ -9,6 +9,7 @@ pub enum RT {
     Unit,
     Bool,
     Int(IntTy),
+    Float(u8),
     Array(Box<RT>, usize),
     Struct(String),
     Vec(Box<RT>),
@@ -25,6 +26,7 @@ impl RT {
             RT::Unit => "()".into(),
             RT::Bool => "bool".into(),
             RT::Int(i) => i.rust().into(),
+            RT::Float(b) => format!("f{b}"),
             RT::Array(t, n) => format!("[{}; {n}]", t.show()),
             RT::Struct(s) => s.clone(),
             RT::Vec(t) => format!("Vec<{}>", t.show()),
@@ -39,6 +41,7 @@ impl RT {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RE {
     Lit(i128, IntTy),
+    Flt(f64, u8),
     /// A character constant, printed as `b'a'`; its value always fits `u8`.
     Byte(u8),
     Bool(bool),
@@ -50,6 +53,8 @@ pub enum RE {
     Deref(Box<RE>),
     Ref(bool, Box<RE>),
     Bin(BinOp, Box<RE>, Box<RE>),
+    /// A comparison of floating-point numbers: `!(a < b)` is not `a >= b` when one is NaN.
+    FCmp(BinOp, Box<RE>, Box<RE>),
     Method(Box<RE>, String, Vec<RE>),
     Call(String, Vec<RE>),
     /// The number type it came from, when known, helps to plant realistic mistakes.
@@ -185,9 +190,10 @@ impl RE {
     fn prec(&self) -> u8 {
         match self {
             RE::Lit(v, _) if *v < 0 => 18,
+            RE::Flt(v, _) if v.is_sign_negative() => 18,
             RE::Neg(_) | RE::Not(_) | RE::Deref(_) | RE::Ref(..) => 18,
             RE::Cast(..) => 17,
-            RE::Bin(o, ..) => op_prec(*o),
+            RE::Bin(o, ..) | RE::FCmp(o, ..) => op_prec(*o),
             RE::Range(..) => 5,
             RE::If(..) | RE::Block(..) | RE::Unsafe(_) => 1,
             _ => 20,
@@ -197,7 +203,7 @@ impl RE {
     /// Does this expression fix its own number type, or would rustc have to guess?
     fn anchored(&self) -> bool {
         match self {
-            RE::Lit(..) => false,
+            RE::Lit(..) | RE::Flt(..) => false,
             RE::Neg(a) | RE::Not(a) => a.anchored(),
             RE::Bin(o, a, b) => match o {
                 BinOp::Shl | BinOp::Shr => a.anchored(),
@@ -212,7 +218,7 @@ impl RE {
     fn ends_with_cast(&self) -> bool {
         match self {
             RE::Cast(..) => true,
-            RE::Bin(_, _, b) => b.ends_with_cast(),
+            RE::Bin(_, _, b) | RE::FCmp(_, _, b) => b.ends_with_cast(),
             RE::Neg(a) | RE::Not(a) | RE::Deref(a) | RE::Ref(_, a) => a.ends_with_cast(),
             _ => false,
         }
@@ -242,6 +248,21 @@ impl RE {
                     format!("{body}{}", t.rust())
                 }
             }
+            RE::Flt(v, bits) => {
+                let body = match (v.is_finite(), bits) {
+                    (false, _) if v.is_nan() => return format!("f{bits}::NAN"),
+                    (false, _) if *v > 0.0 => return format!("f{bits}::INFINITY"),
+                    (false, _) => return format!("f{bits}::NEG_INFINITY"),
+                    (_, 32) => format!("{:?}", *v as f32),
+                    _ => format!("{v:?}"),
+                };
+                if typed || *bits == 64 {
+                    body
+                } else {
+                    body + "f32"
+                }
+            }
+            RE::FCmp(o, a, b) => RE::Bin(*o, a.clone(), b.clone()).show(typed),
             RE::Byte(b) => format!("b'{}'", std::ascii::escape_default(*b)),
             RE::Bool(b) => b.to_string(),
             RE::Var(s) | RE::Code(s) => s.clone(),
@@ -284,6 +305,7 @@ impl RE {
                     // `5.pow()` is ambiguous even when 5 can only be an i32.
                     RE::Lit(v, t) if *v < 0 => format!("({v}{})", t.rust()),
                     RE::Lit(v, t) => format!("{v}{}", t.rust()),
+                    RE::Flt(v, b) if v.is_finite() => format!("({}_f{b})", RE::Flt(*v, 64).show(true)),
                     r => r.at(20, false),
                 };
                 format!("{r}.{m}({})", list(args))
@@ -324,7 +346,7 @@ impl RE {
         match self {
             RE::Block(..) | RE::Call(..) | RE::Unsafe(_) | RE::VecRepeat(..) => false,
             RE::Neg(a) | RE::Not(a) | RE::Deref(a) | RE::Ref(_, a) | RE::Cast(a, ..) | RE::Field(a, _) => a.pure(),
-            RE::Bin(_, a, b) | RE::Index(a, b) => a.pure() && b.pure(),
+            RE::Bin(_, a, b) | RE::FCmp(_, a, b) | RE::Index(a, b) => a.pure() && b.pure(),
             RE::Method(a, _, v) => a.pure() && v.iter().all(|x| x.pure()),
             RE::If(a, b, c) => a.pure() && b.pure() && c.pure(),
             _ => true,
@@ -496,7 +518,7 @@ fn visit_e(e: &mut RE, f: &mut dyn FnMut(Site)) {
         RE::Neg(a) | RE::Not(a) | RE::Deref(a) | RE::Ref(_, a) | RE::Cast(a, ..) | RE::Field(a, _) | RE::Unsafe(a) => {
             visit_e(a, f)
         }
-        RE::Bin(_, a, b) | RE::Index(a, b) | RE::VecRepeat(a, b) => {
+        RE::Bin(_, a, b) | RE::FCmp(_, a, b) | RE::Index(a, b) | RE::VecRepeat(a, b) => {
             visit_e(a, f);
             visit_e(b, f);
         }
@@ -584,6 +606,16 @@ fn wrong(site: &Site) -> Vec<(String, Result<RE, RS>)> {
                         Ok(RE::Bin(w, a.clone(), b.clone())),
                     ));
                 }
+            }
+            RE::FCmp(o, a, b) => {
+                if let Some(w) = wrong_op(*o) {
+                    let new = RE::FCmp(w, a.clone(), b.clone());
+                    out.push((format!("`{}` became `{}`", op_str(*o), op_str(w)), Ok(new)));
+                }
+            }
+            RE::Flt(v, b) if v.is_finite() => {
+                let new = RE::Flt(v + 1.0, *b);
+                out.push((format!("`{}` became `{}`", e.show(true), new.show(true)), Ok(new)));
             }
             RE::Method(a, m, v) => {
                 let w: &[&str] = match m.as_str() {

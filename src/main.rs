@@ -24,6 +24,7 @@ REFORGE - renews old C code and tests that the new code behaves the same
 
   reforge translate FILE.c [-o OUT.rs]     write Rust, without testing it
   reforge check FILE.c... [--rust MINE.rs] translate, test, print the results
+  reforge survey FILE.c...                 count what it could translate, and what stops the rest
   reforge build FILE.c -o OUT.exe          make a small exe without symbols, to recover from
   reforge recover FILE.exe [--about NOTES] recover C from a small exe of your own, and test it
   reforge report FILE...                   check .c files, recover .exe files, write one HTML page
@@ -147,6 +148,57 @@ fn print_totals(all: &[FileReport]) {
     }
 }
 
+/// How much of some C code is within reach, without running any of it.
+fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
+    let parts: Vec<Result<translate::Output, String>> = {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new((0..files.len()).map(|_| None).collect::<Vec<_>>());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(f) = files.get(i) else { break };
+                    let r = cfront::read(t, f).map(|p| translate::translate(&p));
+                    out.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        out.into_inner().unwrap().into_iter().flatten().collect()
+    };
+    let (mut safe, mut raw, mut why) = (0, 0, BTreeMap::<String, u32>::new());
+    println!("  translated  refused  file");
+    for (f, r) in files.iter().zip(parts) {
+        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        match r {
+            Err(e) => println!("           -        -  {name}: {}", e.lines().next().unwrap_or("")),
+            Ok(o) => {
+                println!("  {:>10}  {:>7}  {name}", o.done.len(), o.refused.len());
+                let unsafe_ = o.done.iter().filter(|d| o.plans.get(&d.name).is_some_and(|p| p.raw.is_some())).count();
+                raw += unsafe_;
+                safe += o.done.len() - unsafe_;
+                for r in &o.refused {
+                    // Names differ, reasons repeat.
+                    let words: Vec<&str> = r.refusal.why.split('`').collect();
+                    let known = |w: &str| ["goto", "switch", "for", "static", "extern"].contains(&w);
+                    let text: String = words
+                        .iter()
+                        .enumerate()
+                        .map(|(i, w)| if i % 2 == 0 || known(w) { *w } else { "..." })
+                        .collect();
+                    *why.entry(text).or_default() += 1;
+                }
+            }
+        }
+    }
+    let refused: u32 = why.values().sum();
+    let all = safe + raw + refused as usize;
+    println!("\n{all} functions: {safe} to safe Rust, {raw} to unsafe Rust, {refused} refused");
+    let mut why: Vec<_> = why.into_iter().collect();
+    why.sort_by_key(|w| std::cmp::Reverse(w.1));
+    why.iter().take(25).for_each(|(w, n)| println!("  {n:>5} x {w}"));
+    Ok(())
+}
+
 fn run(v: &[String]) -> Result<bool, String> {
     let Some(cmd) = v.first() else {
         print!("{HELP}");
@@ -195,6 +247,7 @@ fn run(v: &[String]) -> Result<bool, String> {
                 fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
             }
         }
+        "survey" => survey(&t, &a.files)?,
         "build" => {
             let to = a.target.clone().ok_or("build needs -o OUT.exe")?;
             let abs =

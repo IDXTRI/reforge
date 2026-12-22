@@ -17,7 +17,11 @@ typedef struct {
     uint32_t heap;  /* 1 past the end, 2 before the start, 3 after free */
     uint32_t write;
     uint32_t leaks;
+    uint32_t kept;  /* size of the memory from malloc that the call returned, plus 1 */
 } Report;
+
+/* How to read the answer. */
+enum { RF_NUMBER, RF_DECIMAL, RF_MALLOC };
 
 /* ---- branches and fuel ---- */
 static uint32_t *guards, *guards_end;
@@ -155,27 +159,42 @@ static int note(EXCEPTION_POINTERS *x, Report *r)
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-typedef uint64_t (*Any)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+/* On Windows x64 every argument takes one 64-bit slot and the caller cleans up, so passing
+   spare arguments is harmless. A call with `...` puts each of the first four in a whole-number
+   register and in a floating-point one, so the function finds them wherever it looks. */
+typedef uint64_t (*Any)(double, ...);
+typedef double (*AnyDecimal)(double, ...);
 
-/* On Windows x64 every whole-number argument takes one 64-bit slot and the caller
-   cleans up, so passing spare arguments is harmless. */
-API uint64_t rf_call(void *f, const uint64_t *a, int64_t max_fuel, int start, int pattern, Report *r)
+API uint64_t rf_call(void *f, const uint64_t *bits, int64_t max_fuel, int start, int pattern,
+                     int answer, uint8_t *keep, uint32_t room, Report *r)
 {
     uint64_t v = 0;
+    double a[12], d;
     memset(r, 0, sizeof *r);
+    memcpy(a, bits, sizeof a);
     fuel = max_fuel;
     at_start = start;
     fill = (uint8_t)pattern;
     __try {
-        v = ((Any)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+        if (answer == RF_DECIMAL) {
+            d = ((AnyDecimal)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+            memcpy(&v, &d, sizeof v);
+        } else {
+            v = ((Any)f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+        }
     }
     __except (note(GetExceptionInformation(), r)) {
         if (r->code == EXCEPTION_STACK_OVERFLOW)
             _resetstkoflw();
     }
     for (int i = 0; i < blocks; i++) {
-        r->leaks += block[i].live;
+        if (answer == RF_MALLOC && !r->code && block[i].live && (uint64_t)block[i].p == v
+            && block[i].size <= room) {
+            memcpy(keep, block[i].p, block[i].size);
+            r->kept = (uint32_t)block[i].size + 1;
+        } else {
+            r->leaks += block[i].live;
+        }
         VirtualFree(block[i].base, 0, MEM_RELEASE);
     }
     blocks = 0;

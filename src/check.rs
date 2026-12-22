@@ -2,7 +2,7 @@
 
 use crate::cast::*;
 use crate::contract::{self, Param};
-use crate::engine::{self, Job, New, Old, Outcome};
+use crate::engine::{self, Job, New, Old, Outcome, Ret};
 use crate::plan;
 use crate::rir::{RFn, RT};
 use crate::toolchain::Tools;
@@ -23,6 +23,8 @@ pub enum Verdict {
 pub struct FnReport {
     pub name: String,
     pub line: u32,
+    /// The header it stands in, if not the file itself.
+    pub file: String,
     pub old: String,
     pub new: Option<String>,
     pub verdict: Verdict,
@@ -97,7 +99,13 @@ pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String
     let kinds: [(&str, Vec<&str>); 3] = [
         (
             "checked",
-            vec!["-O1", "-fsanitize=undefined", "-fsanitize-trap=undefined", cover, "-ftrivial-auto-var-init=pattern"],
+            vec![
+                "-O1",
+                "-fsanitize=undefined,float-cast-overflow",
+                "-fsanitize-trap=undefined,float-cast-overflow",
+                cover,
+                "-ftrivial-auto-var-init=pattern",
+            ],
         ),
         ("plain", vec!["-O0", cover, "-ftrivial-auto-var-init=zero"]),
         ("fast", vec!["-O2"]),
@@ -133,6 +141,8 @@ fn wrapper(f: &RFn, path: &str, symbol: &str) -> String {
             match t {
                 RT::Int(k) => format!("a({i}) as {}", k.rust()),
                 RT::Bool => format!("a({i}) & 1 != 0"),
+                RT::Float(32) => format!("f32::from_bits(a({i}) as u32)"),
+                RT::Float(_) => format!("f64::from_bits(a({i}))"),
                 RT::Slice(e, m) => {
                     let m = if *m { "_mut" } else { "" };
                     format!("std::slice::from_raw_parts{m}(a({i}) as *mut {}, l({i}))", ty(e))
@@ -153,7 +163,11 @@ fn wrapper(f: &RFn, path: &str, symbol: &str) -> String {
         }
     }
     let call = format!("{path}::{}({})", f.name, args.join(", "));
-    let body = if f.ret == RT::Unit { format!("{call}; 0") } else { format!("({call}) as u64") };
+    let body = match f.ret {
+        RT::Unit => format!("{call}; 0"),
+        RT::Float(_) => format!("({call}).to_bits() as u64"),
+        _ => format!("({call}) as u64"),
+    };
     format!(
         "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}(a: *const u64, l: *const usize, r: *mut u64, m: *mut u8, n: usize) -> usize {{\n    \
          let a = |i: usize| *a.add(i);\n    let l = |i: usize| *l.add(i);\n    run(r, m, n, || {{ {body} }})\n}}\n\n"
@@ -337,8 +351,9 @@ pub fn rust_file(t: &Tools, dir: &Path, stem: &str, o: &Output) -> String {
 }
 
 /// Numbers written in a function and everything it calls.
-pub fn hints(p: &Program, f: &Function) -> Vec<i128> {
+pub fn hints(p: &Program, f: &Function) -> (Vec<i128>, Vec<u64>) {
     let mut v: Vec<i128> = vec![];
+    let mut decimals: Vec<u64> = vec![];
     let mut todo = vec![f.name.clone()];
     let mut done = HashSet::new();
     while let Some(n) = todo.pop() {
@@ -346,7 +361,12 @@ pub fn hints(p: &Program, f: &Function) -> Vec<i128> {
             continue;
         }
         let Some(f) = p.functions.iter().find(|f| f.name == n) else { continue };
-        plan::walk_fn(f, &mut |e| v.extend(translate::const_of(e)));
+        plan::walk_fn(f, &mut |e| {
+            v.extend(translate::const_of(e));
+            if let Ek::Float(d) = e.k {
+                decimals.push(d.to_bits());
+            }
+        });
         f.body.iter().for_each(|s| {
             walk_stmts(s, &mut |s| {
                 if let Sk::Switch(_, c) = &s.k {
@@ -358,13 +378,18 @@ pub fn hints(p: &Program, f: &Function) -> Vec<i128> {
     }
     v.sort();
     v.dedup();
-    v
+    decimals.sort();
+    decimals.dedup();
+    (v, decimals)
 }
 
 pub fn contract_for(p: &Program, o: &Output, f: &Function) -> Result<Vec<Param>, String> {
-    let words = contract::comment_above(&p.source, f.line).unwrap_or_default();
+    let words = f.words.clone();
     let ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
     let ids: Vec<DeclId> = f.params.iter().map(|p| p.id).collect();
+    if matches!(f.ret, Ty::Struct(_)) {
+        return Err("it returns a whole struct by value".into());
+    }
     contract::params(&ps, &ids, o.plans.get(&f.name), &words, &p.structs)
 }
 
@@ -407,12 +432,14 @@ fn job(
     new: New,
     opt: &Options,
 ) -> Job {
+    let (hints, decimals) = hints(p, f);
     Job {
         old: Old::Builds { checked: dlls[0].clone(), plain: dlls[1].clone(), fast: dlls[2].clone(), index },
         new,
         params,
-        ret: f.ret.clone(),
-        hints: hints(p, f),
+        ret: Ret::Number(f.ret.clone()),
+        hints,
+        decimals,
         seed: opt.seed,
         cases: opt.cases,
         millis: opt.millis,
@@ -476,6 +503,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
         let mut r = FnReport {
             name: f.name.clone(),
             line: f.line,
+            file: f.file.clone(),
             old: f.text.clone(),
             new: if refused.is_some() { None } else { texts.get(&translate::safe_name(&f.name)).cloned() },
             verdict: Verdict::Unchecked,
@@ -528,6 +556,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
         out.push(FnReport {
             name: x.name.clone(),
             line: x.line,
+            file: x.file.clone(),
             old: x.text.clone(),
             new: None,
             verdict: Verdict::Unchecked,
@@ -539,7 +568,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
             outcome: None,
         });
     }
-    out.sort_by_key(|r| r.line);
+    out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     Ok(FileReport {
         title: path.file_name().unwrap().to_string_lossy().into(),
         kind: "translate".into(),
@@ -720,6 +749,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         let mut r = FnReport {
             name: name.clone(),
             line: rva,
+            file: String::new(),
             old: exe.listing(rva, &all),
             new: None,
             verdict: Verdict::Unchecked,
@@ -768,7 +798,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         for f in &prog.functions {
             let (rva, l) = &found[&f.name];
             let at = out.iter().position(|r| r.name == f.name).unwrap();
-            let words = contract::comment_above(&prog.source, f.line).unwrap_or_default();
+            let words = f.words.clone();
             let ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
             let params = match contract::params(&ps, &[], None, &words, &[]) {
                 Ok(p) => p,
@@ -791,8 +821,9 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
                     index: names.iter().position(|n| n == &f.name).unwrap(),
                 },
                 params,
-                ret: f.ret.clone(),
+                ret: Ret::Number(f.ret.clone()),
                 hints: l.hints.clone(),
+                decimals: vec![],
                 seed: opt.seed,
                 cases: opt.cases,
                 millis: opt.millis,

@@ -7,7 +7,15 @@ use serde::{Deserialize, Serialize};
 
 /// A length: a sum of `factor * param * param ...`. A text parameter counts as its length.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Len(pub Vec<(i128, Vec<usize>)>);
+pub struct Len(pub Vec<(i128, Vec<Size>)>);
+
+/// A number that a length depends on.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Size {
+    Param(usize),
+    /// A field of what a parameter points to: `b.len`.
+    Field(usize, usize),
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Leaf {
@@ -16,18 +24,39 @@ pub struct Leaf {
     pub lo: i128,
     pub hi: i128,
     pub name: String,
+    /// For a pointer: which buffer it leads into. Otherwise it is NULL in every test.
+    pub to: Option<usize>,
 }
+
+/// Stands for "any" as the bounds of a floating-point number.
+const ANY: i128 = 1 << 100;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Kind {
-    Num { ty: Ty, lo: i128, hi: i128 },
-    Buf { len: Len, size: usize, leaves: Vec<Leaf>, null: bool },
-    Text { signed: bool, null: bool },
+    Num {
+        ty: Ty,
+        lo: i128,
+        hi: i128,
+    },
+    /// `linked`: as many elements as the test likes, joined through their own pointers.
+    Buf {
+        len: Len,
+        size: usize,
+        leaves: Vec<Leaf>,
+        null: bool,
+        linked: bool,
+    },
+    Text {
+        signed: bool,
+        null: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Param {
     pub name: String,
+    /// Not an argument itself: memory that a field of another one points to.
+    pub inner: bool,
     pub kind: Kind,
 }
 
@@ -53,6 +82,7 @@ fn range(s: &str) -> Option<(i128, i128)> {
 fn bounds(t: &Ty) -> (i128, i128) {
     match t {
         Ty::Int(i) => (i.min(), i.max()),
+        Ty::Float(_) => (-ANY, ANY),
         _ => (0, 1),
     }
 }
@@ -76,19 +106,27 @@ fn leaves(t: &Ty, at: usize, name: &str, structs: &[StructDef], out: &mut Vec<Le
         }
         t => {
             let (lo, hi) = bounds(t);
-            out.push(Leaf { at, ty: t.clone(), lo, hi, name: name.into() })
+            out.push(Leaf { at, ty: t.clone(), lo, hi, name: name.into(), to: None })
         }
     }
 }
 
-fn parse_len(s: &str, names: &[&str]) -> Option<Len> {
+fn parse_len(s: &str, names: &[&str], done: &[Param]) -> Option<Len> {
+    let size = |x: &str| match x.split_once('.') {
+        None => names.iter().position(|n| *n == x).map(Size::Param),
+        Some((p, f)) => {
+            let p = names.iter().position(|n| *n == p)?;
+            let Kind::Buf { leaves, .. } = &done.get(p)?.kind else { return None };
+            Some(Size::Field(p, leaves.iter().position(|l| l.name == f && l.ty.int().is_some())?))
+        }
+    };
     let mut v = vec![];
     for term in s.split('+') {
         let (mut k, mut p) = (1i128, vec![]);
         for x in term.split('*') {
             match x.trim().parse::<i128>() {
                 Ok(n) => k *= n,
-                Err(_) => p.push(names.iter().position(|n| *n == x.trim())?),
+                Err(_) => p.push(size(x.trim())?),
             }
         }
         v.push((k, p));
@@ -115,7 +153,7 @@ pub fn params(
             words.iter().filter_map(|w| w.strip_prefix(name.as_str())?.strip_prefix(sep)).collect::<Vec<_>>()
         };
         let kind = match ty {
-            Ty::Bool | Ty::Int(_) => {
+            Ty::Bool | Ty::Int(_) | Ty::Float(_) => {
                 let (lo, hi) = after(":").iter().find_map(|w| range(w)).unwrap_or(bounds(ty));
                 Kind::Num { ty: ty.clone(), lo, hi }
             }
@@ -126,19 +164,27 @@ pub fn params(
                 let one_byte = e.int().is_some_and(|i| i.bits == 8);
                 let next_len = params.get(i + 1).is_some_and(|p| p.1.int().is_some_and(|i| i.bits >= 32));
                 let single = matches!(ptr, Some(Ptr::Param { slice: false, .. }));
-                let len = if let Some(w) = after("[").first() {
+                let itself = |t: &Ty| matches!(t, Ty::Ptr(x) if x == e);
+                let fields = |s: &String| structs.iter().find(|d| &d.name == s).map(|d| &d.fields);
+                let joined =
+                    matches!(&**e, Ty::Struct(s) if fields(s).is_some_and(|f| f.iter().any(|f| itself(&f.ty))));
+                let linked = joined && after("[").is_empty();
+                let len = if linked {
+                    Len(vec![])
+                } else if let Some(w) = after("[").first() {
                     let w = w.strip_suffix(']').unwrap_or(w);
-                    parse_len(w, &names).ok_or(format!("cannot read the length `{w}` of `{name}`"))?
+                    parse_len(w, &names, &out).ok_or(format!("cannot read the length `{w}` of `{name}`"))?
                 } else if after(":").contains(&"str") {
                     if !one_byte {
                         return Err(format!("`{name}` is marked as text but is not made of characters"));
                     }
-                    out.push(Param { name: name.clone(), kind: Kind::Text { signed: e.int().unwrap().signed, null } });
+                    let kind = Kind::Text { signed: e.int().unwrap().signed, null };
+                    out.push(Param { name: name.clone(), inner: false, kind });
                     continue;
                 } else if single {
                     Len(vec![(1, vec![])])
                 } else if next_len {
-                    Len(vec![(1, vec![i + 1])])
+                    Len(vec![(1, vec![Size::Param(i + 1)])])
                 } else {
                     return Err(format!(
                         "nothing says how long `{name}` is; add for example `reforge: {name}[n]` above it"
@@ -150,6 +196,9 @@ pub fn params(
                 let mut l = vec![];
                 leaves(e, 0, "", structs, &mut l);
                 for leaf in &mut l {
+                    if linked && itself(&leaf.ty) {
+                        leaf.to = Some(i);
+                    }
                     let plain: String = leaf.name.split('[').next().unwrap_or("").into();
                     if let Some(r) =
                         after(".").iter().find_map(|w| range(w.strip_prefix(plain.as_str())?.strip_prefix(':')?))
@@ -157,13 +206,43 @@ pub fn params(
                         (leaf.lo, leaf.hi) = r;
                     }
                 }
-                Kind::Buf { len, size, leaves: l, null }
+                Kind::Buf { len, size, leaves: l, null, linked }
             }
             _ => return Err(format!("`{name}` has a type the tester cannot make")),
         };
-        out.push(Param { name: name.clone(), kind });
+        out.push(Param { name: name.clone(), inner: false, kind });
     }
-    // Lengths must not depend on another buffer's length.
+    // `b.data[b.len]`, `b.name:str`: memory behind a pointer field.
+    for i in 0..params.len() {
+        let Kind::Buf { leaves: all, linked: false, .. } = &out[i].kind else { continue };
+        for (k, leaf) in all.clone().iter().enumerate() {
+            let Ty::Ptr(e) = &leaf.ty else { continue };
+            let name = format!("{}.{}", names[i], leaf.name);
+            let one_byte = e.int().is_some_and(|i| i.bits == 8);
+            let rest: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix(name.as_str())).collect();
+            let kind = if one_byte && rest.contains(&":str") {
+                Kind::Text { signed: e.int().unwrap().signed, null: false }
+            } else if let Some(w) = rest.iter().find_map(|w| w.strip_prefix('[')?.strip_suffix(']')) {
+                let len = parse_len(w, &names, &out).ok_or(format!("cannot read the length `{w}` of `{name}`"))?;
+                let Some((size, _)) = layout(e, structs) else {
+                    return Err(format!("`{name}` points to data of unknown size"));
+                };
+                let mut l = vec![];
+                leaves(e, 0, "", structs, &mut l);
+                Kind::Buf { len, size, leaves: l, null: false, linked: false }
+            } else {
+                continue;
+            };
+            let at = out.len();
+            if let Kind::Buf { leaves, .. } = &mut out[i].kind {
+                leaves[k].to = Some(at);
+            }
+            out.push(Param { name, inner: true, kind });
+        }
+    }
+    if out.len() > 16 {
+        return Err("more than 16 pieces of memory".into());
+    }
     Ok(out)
 }
 
@@ -179,12 +258,21 @@ pub fn explain(ps: &[Param]) -> Vec<String> {
             Kind::Text { null, .. } => {
                 v.push(format!("{} is text that ends with a zero{}", p.name, if *null { ", or NULL" } else { "" }))
             }
-            Kind::Buf { len, null, leaves, .. } => {
+            Kind::Buf { len, null, leaves, linked, .. } => {
                 let l: Vec<String> = len
                     .0
                     .iter()
                     .map(|(k, xs)| {
-                        let mut w: Vec<String> = xs.iter().map(|x| ps[*x].name.clone()).collect();
+                        let mut w: Vec<String> = xs
+                            .iter()
+                            .map(|x| match x {
+                                Size::Param(x) => ps[*x].name.clone(),
+                                Size::Field(x, k) => match &ps[*x].kind {
+                                    Kind::Buf { leaves, .. } => format!("{}.{}", ps[*x].name, leaves[*k].name),
+                                    _ => "?".into(),
+                                },
+                            })
+                            .collect();
                         if *k != 1 || w.is_empty() {
                             w.push(k.to_string());
                         }
@@ -193,13 +281,21 @@ pub fn explain(ps: &[Param]) -> Vec<String> {
                     .collect();
                 let l = l.join(" + ");
                 let n = if *null { ", or is NULL" } else { "" };
-                v.push(if l == "1" {
+                let ways = leaves.iter().filter(|l| l.to.is_some()).count();
+                v.push(if *linked && ways == 1 {
+                    format!("{} is a list that ends, or NULL", p.name)
+                } else if *linked {
+                    format!("{} is a tree without loops or shared parts, or NULL", p.name)
+                } else if l == "1" {
                     format!("{} points to one element{n}", p.name)
                 } else {
                     format!("{} holds {l} elements{n}", p.name)
                 });
+                for f in leaves.iter().filter(|f| f.ty.is_ptr() && f.to.is_none()) {
+                    v.push(format!("{}.{} is NULL", p.name, f.name));
+                }
                 let mut done = vec![];
-                for f in leaves.iter().filter(|f| (f.lo, f.hi) != bounds(&f.ty)) {
+                for f in leaves.iter().filter(|f| !f.ty.is_ptr() && (f.lo, f.hi) != bounds(&f.ty)) {
                     let f_name = f.name.split('[').next().unwrap_or("");
                     if !done.contains(&f_name) {
                         done.push(f_name);

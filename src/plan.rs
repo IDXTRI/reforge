@@ -190,7 +190,25 @@ pub fn locals(f: &Function) -> Vec<&Var> {
 pub fn library(name: &str) -> Option<Option<usize>> {
     Some(match name {
         "malloc" | "calloc" | "free" | "strlen" | "abs" => None,
-        "memset" | "memcpy" => Some(0),
+        "memset" | "memcpy" | "memmove" => Some(0),
+        _ if exact_math(name).is_some() => None,
+        _ => return None,
+    })
+}
+
+/// Math functions whose result is fixed to the last bit, as Rust methods.
+/// Others, such as `sin`, may round differently from one library to the next.
+pub fn exact_math(name: &str) -> Option<(&'static str, u8)> {
+    let (name, bits) = match name.strip_suffix('f') {
+        Some(n) => (n, 32),
+        None => (name, 64),
+    };
+    Some(match name {
+        "sqrt" => ("sqrt", bits),
+        "fabs" => ("abs", bits),
+        "floor" => ("floor", bits),
+        "ceil" => ("ceil", bits),
+        "trunc" => ("trunc", bits),
         _ => return None,
     })
 }
@@ -452,6 +470,16 @@ fn plan_fn(f: &Function, prog: &Program, plans: &BTreeMap<String, FnPlan>) -> Fn
             }
         }
     });
+    walk_fn(f, &mut |e| {
+        if let (Ek::Member { field, .. }, true) = (&e.k, e.ty.is_ptr()) {
+            need(e.line, format!("the pointer `{field}` lives inside a struct"));
+        }
+    });
+    for v in f.params.iter().chain(locals.iter().copied()) {
+        if v.ty.pointee().is_some_and(|t| t.is_ptr()) {
+            need(v.line, format!("`{}` leads to other pointers", v.name));
+        }
+    }
     for p in &f.params {
         if let Ty::Ptr(t) = &p.ty {
             if **t == Ty::Void {

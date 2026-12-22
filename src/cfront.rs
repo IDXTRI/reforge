@@ -7,20 +7,82 @@ use crate::toolchain::Tools;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 type R<T> = Result<T, Refusal>;
 
-struct Cx<'a> {
-    src: &'a str,
+/// One source file, as far as positions need it.
+struct Source {
+    /// Empty for the file that was asked for.
+    name: String,
+    text: String,
     line_starts: Vec<usize>,
+}
+
+impl Source {
+    fn new(name: String, text: String) -> Source {
+        let mut line_starts = vec![0];
+        line_starts.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
+        Source { name, text, line_starts }
+    }
+    fn line(&self, off: usize) -> u32 {
+        self.line_starts.partition_point(|s| *s <= off) as u32
+    }
+    fn span(&self, d: &Value) -> (usize, usize) {
+        let b = offset(&d["range"]["begin"]).unwrap_or(0);
+        let end = place(&d["range"]["end"]);
+        let e = end["offset"].as_u64().unwrap_or(0) as usize + end["tokLen"].as_u64().unwrap_or(0) as usize;
+        (b, e.min(self.text.len()).max(b))
+    }
+}
+
+struct Cx {
+    src: Rc<Source>,
     typedefs: HashMap<String, String>,
     enum_consts: HashMap<u64, i128>,
-    enums: Vec<String>,
     /// Ids of file-level variables that may change, with their names.
     globals: HashMap<u64, String>,
-    consts: Vec<u64>,
+    /// Constants declared inside functions, by id, with a name of their own.
+    renamed: HashMap<u64, String>,
+    consts: Vec<Var>,
     structs: Vec<StructDef>,
+    inside: String,
     at: u32,
+}
+
+/// Headers that came with the compiler or Windows are not ours to translate.
+fn is_system(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_lowercase();
+    p.is_empty() || ["/windows kits/", "/microsoft visual studio/", "/lib/clang/"].iter().any(|s| p.contains(s))
+}
+
+/// clang names a file only when it differs from the last one it named. Follows the order it
+/// printed in, and returns the file of each top-level declaration.
+fn files_of(tree: &Value) -> Vec<String> {
+    fn loc(l: &Value, cur: &mut String) {
+        for part in [&l["spellingLoc"], &l["expansionLoc"], l] {
+            if let Some(f) = part["file"].as_str() {
+                *cur = f.into();
+            }
+        }
+    }
+    fn go(v: &Value, cur: &mut String) {
+        loc(&v["loc"], cur);
+        loc(&v["range"]["begin"], cur);
+        loc(&v["range"]["end"], cur);
+        for list in ["inner", "array_filler"] {
+            v[list].as_array().into_iter().flatten().for_each(|k| go(k, cur));
+        }
+    }
+    let mut cur = String::new();
+    kids(tree)
+        .map(|d| {
+            loc(&d["loc"], &mut cur);
+            let mine = cur.clone();
+            go(d, &mut cur);
+            mine
+        })
+        .collect()
 }
 
 pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
@@ -35,32 +97,51 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
     if !out.status.success() {
         return Err(format!("the C code does not compile:\n{stderr}"));
     }
-    let unsequenced: Vec<u32> = stderr
+    // `path:line:column: warning: ... [-Wunsequenced]`
+    let unsequenced: Vec<(String, u32)> = stderr
         .lines()
         .filter(|l| l.contains("[-Wunsequenced]"))
-        .filter_map(|l| l.split(".c:").nth(1)?.split(':').next()?.parse().ok())
+        .filter_map(|l| {
+            let mut p = l.split(": warning:").next()?.rsplitn(3, ':');
+            let line = p.nth(1)?.parse().ok()?;
+            Some((p.next()?.to_string(), line))
+        })
         .collect();
     let mut de = serde_json::Deserializer::from_slice(&out.stdout);
     de.disable_recursion_limit();
     let tree: Value = serde::Deserialize::deserialize(&mut de).map_err(|e| format!("cannot read clang's tree: {e}"))?;
 
-    let mut line_starts = vec![0];
-    line_starts.extend(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
+    let main_file = Rc::new(Source::new(String::new(), src));
+    let mut sources: HashMap<String, Rc<Source>> = HashMap::new();
     let mut cx = Cx {
-        src: &src,
-        line_starts,
+        src: main_file.clone(),
         typedefs: HashMap::new(),
         enum_consts: HashMap::new(),
-        enums: vec![],
         globals: HashMap::new(),
+        renamed: HashMap::new(),
         consts: vec![],
         structs: vec![],
+        inside: String::new(),
         at: 0,
     };
     let mut prog = Program::default();
     let mut nameless: HashMap<u64, usize> = HashMap::new();
-    for d in kids(&tree) {
+    let files = files_of(&tree);
+    for (d, file) in kids(&tree).zip(&files) {
         let main = offset(&d["loc"]).is_some() && !from_header(&d["loc"]);
+        let ours = main || (offset(&d["loc"]).is_some() && !is_system(file));
+        if ours {
+            cx.src = if main {
+                main_file.clone()
+            } else {
+                let load = || {
+                    let name = Path::new(file).file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let text = String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned();
+                    Rc::new(Source::new(name, text))
+                };
+                sources.entry(file.clone()).or_insert_with(load).clone()
+            };
+        }
         match kind(d) {
             "TypedefDecl" => {
                 let name = text(&d["name"]).to_string();
@@ -72,38 +153,15 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
                     cx.typedefs.insert(name, q);
                 }
             }
-            "RecordDecl" if main && d["completeDefinition"].as_bool() == Some(true) => {
-                let mut def = StructDef { name: text(&d["name"]).into(), ..Default::default() };
-                if text(&d["tagUsed"]) != "struct" {
-                    def.bad = Some("a union".into());
+            "RecordDecl" if ours && d["completeDefinition"].as_bool() == Some(true) => {
+                let name = text(&d["name"]).to_string();
+                let nameless_ = name.is_empty();
+                let ix = cx.record(d, name);
+                if nameless_ {
+                    nameless.insert(id(d), ix);
                 }
-                for f in kids(d) {
-                    match kind(f) {
-                        "FieldDecl" => {
-                            if f["isBitfield"].as_bool() == Some(true) {
-                                def.bad = Some("bit-fields".into());
-                            }
-                            if text(&f["type"]["qualType"]).contains('*') {
-                                def.bad = Some("a pointer inside a struct, as in a linked list".into());
-                                continue;
-                            }
-                            match cx.ty(&f["type"]) {
-                                Ok(t) => def.fields.push(Field { name: text(&f["name"]).into(), ty: t }),
-                                Err(e) => def.bad = Some(e.why),
-                            }
-                        }
-                        k if k.ends_with("Attr") => def.bad = Some("a struct with layout attributes".into()),
-                        "RecordDecl" => def.bad = Some("a nested struct definition".into()),
-                        _ => {}
-                    }
-                }
-                if def.name.is_empty() {
-                    nameless.insert(id(d), cx.structs.len());
-                }
-                cx.structs.push(def);
             }
             "EnumDecl" => {
-                cx.enums.push(text(&d["name"]).into());
                 let mut next = 0i128;
                 for c in kids(d).filter(|c| kind(c) == "EnumConstantDecl") {
                     if let Some(v) = kids(c).next().and_then(|e| text(&e["value"]).parse::<i128>().ok()) {
@@ -113,30 +171,22 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
                     next += 1;
                 }
             }
-            "VarDecl" if main => {
-                let q = text(&d["type"]["qualType"]);
-                let name = text(&d["name"]).to_string();
-                let is_const = q.split_whitespace().any(|w| w == "const") && !q.contains('*');
-                let var = if is_const { cx.var(d).ok().filter(|v| v.init.is_some()) } else { None };
-                match var {
-                    Some(v) => {
-                        cx.consts.push(v.id);
-                        prog.consts.push(v);
-                    }
-                    None => {
-                        cx.globals.insert(id(d), name);
-                    }
+            "VarDecl" if ours => {
+                if !cx.constant(d) {
+                    cx.globals.insert(id(d), text(&d["name"]).into());
                 }
             }
-            "FunctionDecl" if main => {
+            "FunctionDecl" if ours => {
                 let Some(body) = kids(d).find(|k| kind(k) == "CompoundStmt") else { continue };
                 let name = text(&d["name"]).to_string();
-                let (b, e) = cx.span(d);
-                let (line, end_line) = (cx.line(b), cx.line(e.saturating_sub(1)));
-                let text_ = src.get(b..e).unwrap_or("").replace("\r\n", "\n");
-                let bad = unsequenced.iter().find(|l| (line..=end_line).contains(l));
+                let (b, e) = cx.src.span(d);
+                let (line, end_line) = (cx.src.line(b), cx.src.line(e.saturating_sub(1)));
+                let text_ = cx.src.text.get(b..e).unwrap_or("").replace("\r\n", "\n");
+                let here = |f: &str| if main { !files.iter().any(|x| x == f && x != file) } else { f == file };
+                let bad = unsequenced.iter().find(|(f, l)| (line..=end_line).contains(l) && here(f));
+                cx.inside = name.clone();
                 let f = match bad {
-                    Some(l) => Err(Refusal {
+                    Some((_, l)) => Err(Refusal {
                         line: *l,
                         why: "changes a variable twice in one expression, which C leaves undefined".into(),
                     }),
@@ -144,14 +194,16 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
                 };
                 match f {
                     Ok(f) => prog.functions.push(f),
-                    Err(refusal) => prog.refused.push(Refused { name, line, text: text_, refusal }),
+                    Err(refusal) => {
+                        prog.refused.push(Refused { name, line, file: cx.src.name.clone(), text: text_, refusal })
+                    }
                 }
             }
             _ => {}
         }
     }
     prog.structs = cx.structs;
-    prog.source = src.clone();
+    prog.consts = cx.consts;
     Ok(prog)
 }
 
@@ -193,22 +245,72 @@ fn find_tag(v: &Value) -> Option<u64> {
     }
     None
 }
-impl Cx<'_> {
-    fn line(&self, off: usize) -> u32 {
-        self.line_starts.partition_point(|s| *s <= off) as u32
+impl Cx {
+    /// Reads a struct, and those written inside it. Returns its place in the list.
+    fn record(&mut self, d: &Value, name: String) -> usize {
+        let mut def = StructDef { name, ..Default::default() };
+        if text(&d["tagUsed"]) != "struct" {
+            def.bad = Some("a union".into());
+        }
+        let mut last: Option<(usize, bool)> = None;
+        for f in kids(d) {
+            match kind(f) {
+                "FieldDecl" => {
+                    let name = text(&f["name"]).to_string();
+                    if f["isBitfield"].as_bool() == Some(true) {
+                        def.bad = Some("bit-fields".into());
+                    }
+                    if name.is_empty() {
+                        def.bad = Some("a struct with a nameless part".into());
+                    }
+                    let q = text(&f["type"]["qualType"]);
+                    if let Some((ix, true)) = last.take() {
+                        // `struct { ... } name;`: name it after the field.
+                        let new = format!("{}_{name}", if def.name.is_empty() { "part" } else { &def.name });
+                        self.structs[ix].name = new.clone();
+                        let q = q.split('[').next().unwrap().trim_end_matches(['*', ' ']);
+                        self.typedefs.insert(q.into(), format!("struct {new}"));
+                    }
+                    // Calls through it are refused; the struct around it is still fine.
+                    let t = if q.contains("(*)(") { Ok(Ty::Ptr(Box::new(Ty::Void))) } else { self.ty(&f["type"]) };
+                    match t {
+                        Ok(t) => def.fields.push(Field { name, ty: t }),
+                        Err(e) => def.bad = Some(e.why),
+                    }
+                }
+                k if k.ends_with("Attr") => def.bad = Some("a struct with layout attributes".into()),
+                "RecordDecl" if f["completeDefinition"].as_bool() == Some(true) => {
+                    let name = text(&f["name"]).to_string();
+                    let nameless = name.is_empty();
+                    last = Some((self.record(f, name), nameless));
+                }
+                _ => {}
+            }
+        }
+        self.structs.push(def);
+        self.structs.len() - 1
     }
-    fn span(&self, d: &Value) -> (usize, usize) {
-        let b = offset(&d["range"]["begin"]).unwrap_or(0);
-        let end = place(&d["range"]["end"]);
-        let e = end["offset"].as_u64().unwrap_or(0) as usize + end["tokLen"].as_u64().unwrap_or(0) as usize;
-        (b, e.min(self.src.len()).max(b))
+
+    /// Keeps a variable that never changes. False if this one may.
+    fn constant(&mut self, d: &Value) -> bool {
+        let q = text(&d["type"]["qualType"]);
+        let is_const = q.split(|c: char| !c.is_alphanumeric()).any(|w| w == "const") && !q.contains('*');
+        let var = if is_const { self.var(d).ok().filter(|v| v.init.is_some()) } else { None };
+        let Some(mut v) = var else { return false };
+        if self.consts.iter().any(|c| c.name.eq_ignore_ascii_case(&v.name)) {
+            v.name = format!("{}_{}", self.inside, v.name);
+            self.renamed.insert(v.id, v.name.clone());
+        }
+        self.consts.push(v);
+        true
     }
+
     fn no<T>(&self, why: impl Into<String>) -> R<T> {
         Err(Refusal { line: self.at, why: why.into() })
     }
     fn mark(&mut self, v: &Value) {
         if let Some(o) = offset(&v["range"]["begin"]) {
-            self.at = self.line(o);
+            self.at = self.src.line(o);
         }
     }
 
@@ -218,6 +320,9 @@ impl Cx<'_> {
 
     fn ty_str(&self, s: &str) -> R<Ty> {
         let mut s = s.trim();
+        if let Some(t) = self.typedefs.get(s).filter(|_| s.contains("(unnamed") || s.contains("(anonymous")) {
+            return self.ty_str(&t.clone());
+        }
         if s.contains("volatile") {
             return self.no("volatile data");
         }
@@ -245,7 +350,13 @@ impl Cx<'_> {
             }
         }
         if let Some(inner) = s.strip_suffix('*') {
-            return Ok(wrap(Ty::Ptr(Box::new(self.ty_str(inner)?))));
+            let to = match (self.ty_str(inner), self.behind(inner)) {
+                (Ok(t), _) => t,
+                // What a pointer leads to only matters where the code goes there.
+                (Err(_), Some(name)) => Ty::Struct(name),
+                (Err(e), None) => return Err(e),
+            };
+            return Ok(wrap(Ty::Ptr(Box::new(to))));
         }
         let words: Vec<&str> = s.split_whitespace().filter(|w| *w != "const").collect();
         let int = |b, s| Ty::Int(IntTy::new(b, s));
@@ -262,7 +373,8 @@ impl Cx<'_> {
             ["unsigned", "int"] | ["unsigned", "long"] => int(32, false),
             ["long", "long"] | ["__int64"] => int(64, true),
             ["unsigned", "long", "long"] => int(64, false),
-            ["float"] | ["double"] | ["long", "double"] => return self.no("floating-point numbers"),
+            ["float"] => Ty::Float(32),
+            ["double"] | ["long", "double"] => Ty::Float(64),
             ["enum", ..] => int(32, true),
             ["union", ..] => return self.no("a union"),
             ["struct", name] => return self.struct_ty(name).map(wrap),
@@ -274,6 +386,19 @@ impl Cx<'_> {
             _ => return self.no(format!("the type `{s}`")),
         };
         Ok(wrap(t))
+    }
+
+    /// The name of a struct or union that is unknown, unsupported or still being read.
+    fn behind(&self, s: &str) -> Option<String> {
+        let words: Vec<&str> = s.split_whitespace().filter(|w| *w != "const").collect();
+        match words.as_slice() {
+            ["struct" | "union", name] if !name.starts_with('(') => Some((*name).into()),
+            [name] => match self.typedefs.get(*name) {
+                Some(t) if t != name => self.behind(&t.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn struct_ty(&self, name: &str) -> R<Ty> {
@@ -303,7 +428,8 @@ impl Cx<'_> {
             params.push(v);
         }
         let body = self.block(body)?;
-        Ok(Function { name, ret, params, body, line, text: text_ })
+        let words = crate::contract::comment_above(&self.src.text, line).unwrap_or_default();
+        Ok(Function { name, ret, params, body, line, file: self.src.name.clone(), text: text_, words })
     }
 
     fn var(&mut self, d: &Value) -> R<Var> {
@@ -336,6 +462,9 @@ impl Cx<'_> {
                         return self.no("a type declared inside a function");
                     }
                     let sc = text(&d["storageClass"]);
+                    if sc == "static" && self.constant(d) {
+                        continue;
+                    }
                     if sc == "static" || sc == "extern" {
                         return self.no(format!("a `{sc}` variable inside a function"));
                     }
@@ -422,7 +551,7 @@ impl Cx<'_> {
             "CharacterLiteral" => Ek::Char(e["value"].as_i64().unwrap_or(0) as i128),
             "StringLiteral" => Ek::Str(self.string(text(&e["value"]))?),
             "ImplicitValueInitExpr" => Ek::Zero,
-            "FloatingLiteral" => return self.no("floating-point numbers"),
+            "FloatingLiteral" => Ek::Float(text(&e["value"]).parse().or_else(|_| self.no("this number"))?),
             "DeclRefExpr" => {
                 let r = &e["referencedDecl"];
                 let rid = id(r);
@@ -438,6 +567,7 @@ impl Cx<'_> {
                     return self
                         .no(format!("the global variable `{name}`, which can change behind the function's back"));
                 } else {
+                    let name = self.renamed.get(&rid).cloned().unwrap_or(name);
                     Ek::Var(rid, name)
                 }
             }
@@ -449,7 +579,8 @@ impl Cx<'_> {
                     "NoOp" if x.ty.is_ptr() => CastKind::PtrSame,
                     "NoOp" => return Ok(x),
                     "IntegralCast" => CastKind::Int,
-                    "IntegralToBoolean" | "PointerToBoolean" => CastKind::ToBool,
+                    "IntegralToFloating" | "FloatingToIntegral" | "FloatingCast" => CastKind::Float,
+                    "IntegralToBoolean" | "PointerToBoolean" | "FloatingToBoolean" => CastKind::ToBool,
                     "ArrayToPointerDecay" => CastKind::Decay,
                     "NullToPointer" => CastKind::Null,
                     "BitCast" => CastKind::PtrBits,

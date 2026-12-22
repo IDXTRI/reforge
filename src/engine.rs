@@ -3,7 +3,7 @@
 //! in the code under test cannot take the tool down.
 
 use crate::cast::{IntTy, Ty};
-use crate::contract::{Kind, Param};
+use crate::contract::{Kind, Leaf, Param, Size};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,14 +34,31 @@ pub enum New {
     None,
 }
 
+/// What a function hands back, and so how two answers are compared.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Ret {
+    Number(Ty),
+    /// A pointer into one of the buffers it was given.
+    Inside,
+    /// A text that lives as long as the program.
+    Text,
+    /// Memory from malloc, compared element by element.
+    Heap {
+        size: usize,
+        leaves: Vec<Leaf>,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub old: Old,
     pub new: New,
     pub params: Vec<Param>,
-    pub ret: Ty,
+    pub ret: Ret,
     /// Numbers that appear in the code: good places to look for trouble.
     pub hints: Vec<i128>,
+    /// The same for decimal numbers, as the bits of an `f64`.
+    pub decimals: Vec<u64>,
     pub seed: u64,
     pub cases: u32,
     pub millis: u64,
@@ -130,8 +147,9 @@ struct Report {
     heap: u32,
     write: u32,
     leaks: u32,
+    kept: u32,
 }
-type Call = unsafe extern "C" fn(*mut c_void, *const u64, i64, i32, i32, *mut Report) -> u64;
+type Call = unsafe extern "C" fn(*mut c_void, *const u64, i64, i32, i32, i32, *mut u8, u32, *mut Report) -> u64;
 
 struct Lib {
     call: Call,
@@ -198,8 +216,31 @@ impl Arena {
 /// What a call did: its result and everything it wrote.
 #[derive(Clone, Debug, PartialEq)]
 struct Seen {
-    ret: Option<i128>,
+    /// One number, the characters of a text, or the contents of returned memory.
+    ret: Option<Vec<i128>>,
     bufs: Vec<Vec<i128>>,
+}
+
+/// A returned value that the old code never set: anything goes.
+const UNSET: i128 = i128::MIN;
+/// A pointer to something the tester did not make.
+const LOST: i128 = i128::MAX;
+/// How much returned memory is kept for comparing.
+const KEEP: usize = 1 << 16;
+
+impl Seen {
+    fn is(&self, new: &Seen) -> bool {
+        let same =
+            |a: &Vec<i128>, b: &Vec<i128>| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || *a == UNSET);
+        self.bufs == new.bufs
+            && match (&self.ret, &new.ret) {
+                (Some(a), Some(b)) => same(a, b),
+                (a, b) => a == b,
+            }
+    }
+    fn lost(&self) -> bool {
+        self.bufs.iter().chain(&self.ret).any(|b| b.contains(&LOST))
+    }
 }
 
 enum Ran {
@@ -221,6 +262,7 @@ fn trap_name(n: u32) -> &'static str {
     match n {
         0 => "a sum that does not fit (signed overflow)",
         3 => "a division by zero, or one that does not fit",
+        5 => "a decimal number that does not fit the whole number it is turned into",
         10 => "a value that is not valid for its type",
         11 => "the end of the function without a `return`",
         12 => "a product that does not fit (signed overflow)",
@@ -242,12 +284,67 @@ fn get(b: &[u8], at: usize, t: &Ty) -> i128 {
             v[..n].copy_from_slice(&b[at..at + n]);
             i.wrap(i128::from_le_bytes(v))
         }
+        Ty::Float(32) => plain(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as i128, t),
+        Ty::Float(_) | Ty::Ptr(_) => plain(u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as i128, t),
         _ => b[at] as i128,
     }
 }
 
+/// Decimal numbers travel as their bits. Every NaN counts as the same one.
+fn plain(bits: i128, t: &Ty) -> i128 {
+    match t {
+        Ty::Float(_) if decimal(bits, t).is_nan() => bits_of(f64::NAN, t),
+        _ => bits,
+    }
+}
+
+fn decimal(bits: i128, t: &Ty) -> f64 {
+    match t {
+        Ty::Float(32) => f32::from_bits(bits as u32) as f64,
+        _ => f64::from_bits(bits as u64),
+    }
+}
+
+fn bits_of(v: f64, t: &Ty) -> i128 {
+    match t {
+        Ty::Float(32) => (v as f32).to_bits() as i128,
+        _ => v.to_bits() as i128,
+    }
+}
+
+fn within(v: i128, t: &Ty, lo: i128, hi: i128) -> bool {
+    match t {
+        Ty::Float(_) if hi < 1 << 99 => (lo as f64..=hi as f64).contains(&decimal(v, t)),
+        Ty::Float(_) => true,
+        _ => (lo..=hi).contains(&v),
+    }
+}
+
+/// Simpler values to try in place of `v`.
+fn simpler(v: i128, t: &Ty) -> Vec<i128> {
+    match t {
+        Ty::Float(_) => {
+            let d = decimal(v, t);
+            [0.0, 1.0, -1.0, 0.5, d.trunc(), d / 16.0, d / 2.0, d - d.signum(), (d * 10.0).trunc() / 10.0, -d]
+                .iter()
+                .map(|d| bits_of(*d, t))
+                .collect()
+        }
+        Ty::Ptr(_) => vec![0],
+        _ => {
+            let (min, max) = t.int().map_or((0, 1), |i| (i.min(), i.max()));
+            vec![0, v / 16, v / 2, v - v.signum() * 8, v - v.signum(), -v, min, max]
+        }
+    }
+}
+
 fn set(b: &mut [u8], at: usize, t: &Ty, v: i128) {
-    let n = t.int().map_or(1, |i| i.bits as usize / 8);
+    let n = match t {
+        Ty::Int(i) => i.bits as usize / 8,
+        Ty::Float(b) => *b as usize / 8,
+        Ty::Ptr(_) => 8,
+        _ => 1,
+    };
     b[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
 }
 
@@ -260,10 +357,18 @@ impl Rig {
             .map(|(k, ps)| {
                 k * ps
                     .iter()
-                    .map(|p| match &c[*p] {
-                        Arg::Num(v) => (*v).clamp(0, 1 << 20),
-                        Arg::Buf(Some(b)) => b.len() as i128 - 1,
-                        Arg::Buf(None) => 0,
+                    .map(|p| match p {
+                        Size::Param(p) => match &c[*p] {
+                            Arg::Num(v) => (*v).clamp(0, 1 << 20),
+                            Arg::Buf(Some(b)) => b.len() as i128 - 1,
+                            Arg::Buf(None) => 0,
+                        },
+                        Size::Field(p, k) => match (&c[*p], &self.job.params[*p].kind) {
+                            (Arg::Buf(Some(b)), Kind::Buf { leaves, size, .. }) if b.len() >= *size => {
+                                get(b, leaves[*k].at, &leaves[*k].ty).clamp(0, 1 << 20)
+                            }
+                            _ => 0,
+                        },
                     })
                     .product::<i128>()
             })
@@ -274,7 +379,7 @@ impl Rig {
     /// Makes every buffer exactly as long as the contract says.
     fn fit(&self, c: &mut Case) {
         for i in 0..c.len() {
-            if let Kind::Buf { size, .. } = self.job.params[i].kind {
+            if let Kind::Buf { size, linked: false, .. } = self.job.params[i].kind {
                 let n = self.length(c, i) * size;
                 if let Arg::Buf(Some(b)) = &mut c[i] {
                     b.resize(n, 0);
@@ -284,13 +389,14 @@ impl Rig {
     }
 
     fn run(&self, lib: &Lib, c: &Case, start: bool, new: bool) -> Ran {
-        let mut args = [0u64; 12];
-        let mut lens = [0usize; 12];
+        let mut args = [0u64; 16];
+        let mut lens = [0usize; 16];
         let mut ptrs = vec![std::ptr::null_mut(); c.len()];
         for (i, a) in c.iter().enumerate() {
             match a {
                 Arg::Num(v) => args[i] = *v as u64,
                 Arg::Buf(None) => {}
+                Arg::Buf(Some(b)) if b.is_empty() && self.linked(i) => {}
                 Arg::Buf(Some(b)) => {
                     ptrs[i] = self.arenas[i].put(b, start);
                     args[i] = ptrs[i] as u64;
@@ -301,7 +407,29 @@ impl Rig {
                 }
             }
         }
+        // Pointers inside the data were kept as element numbers. Now they get real addresses.
+        for (i, a) in c.iter().enumerate() {
+            let (Kind::Buf { leaves, size, .. }, Arg::Buf(Some(b))) = (&self.job.params[i].kind, a) else { continue };
+            for l in leaves.iter().filter(|l| l.ty.is_ptr()) {
+                for at in (0..b.len()).step_by(*size).map(|e| e + l.at) {
+                    let k = get(b, at, &l.ty) as usize;
+                    let Some(j) = l.to.filter(|j| k > 0 && !ptrs[*j].is_null()) else { continue };
+                    let to = ptrs[j] as u64 + ((k - 1) * self.size(j)) as u64;
+                    unsafe { (ptrs[i].add(at) as *mut u64).write_unaligned(to) };
+                }
+            }
+        }
         let mut r = Report::default();
+        let mut keep: Vec<u8> = vec![];
+        let answer = match &self.job.ret {
+            Ret::Number(Ty::Float(_)) => 1,
+            Ret::Heap { .. } => {
+                keep.resize(KEEP, 0);
+                2
+            }
+            _ => 0,
+        };
+        let room = keep.len() as u32;
         let mut msg = [0u8; 400];
         let mut ret = 0u64;
         let fill = if start { 0x00 } else { 0xAA };
@@ -314,13 +442,17 @@ impl Rig {
                 a[2] = &mut ret as *mut u64 as u64;
                 a[3] = msg.as_mut_ptr() as u64;
                 a[4] = msg.len() as u64;
-                let said = (lib.call)(lib.func, a.as_ptr(), i64::MAX, 0, 0, &mut r);
+                a[5] = keep.as_mut_ptr() as u64;
+                a[6] = room as u64;
+                let none = std::ptr::null_mut();
+                let said = (lib.call)(lib.func, a.as_ptr(), i64::MAX, 0, 0, 0, none, 0, &mut r);
                 if r.code == 0 && said > 0 {
                     return Ran::Trap(String::from_utf8_lossy(&msg[..said as usize]).into_owned());
                 }
                 ret
             } else {
-                (lib.call)(lib.func, args.as_ptr(), 3_000_000, start as i32, fill, &mut r)
+                let (start, keep) = (start as i32, keep.as_mut_ptr());
+                (lib.call)(lib.func, args.as_ptr(), 3_000_000, start, fill, answer, keep, room, &mut r)
             }
         };
         if r.code != 0 {
@@ -335,24 +467,92 @@ impl Rig {
                 c => Ran::Trap(format!("a crash (code {c:08x})")),
             };
         }
+        let kept = if wrapped { v } else { r.kept as u64 };
         let out = match &self.job.ret {
-            Ty::Void => None,
-            Ty::Int(i) => Some(i.wrap(v as i128)),
-            _ => Some((v & 0xff) as i128),
+            Ret::Number(Ty::Void) => None,
+            Ret::Number(Ty::Int(i)) => Some(vec![i.wrap(v as i128)]),
+            Ret::Number(t @ Ty::Float(32)) => Some(vec![plain((v & 0xffff_ffff) as i128, t)]),
+            Ret::Number(t @ Ty::Float(_)) => Some(vec![plain(v as i128, t)]),
+            Ret::Number(_) => Some(vec![(v & 0xff) as i128]),
+            Ret::Inside => Some(vec![self.code(v, c, &ptrs)]),
+            Ret::Text if v == 0 => Some(vec![]),
+            Ret::Text => {
+                let s = unsafe { std::ffi::CStr::from_ptr(v as *const c_char) };
+                Some(s.to_bytes_with_nul().iter().map(|b| *b as i128).collect())
+            }
+            // One more than the size, so that NULL and empty memory stay apart.
+            Ret::Heap { .. } if kept == 0 => Some(vec![if wrapped || v == 0 { 0 } else { LOST }]),
+            Ret::Heap { size, leaves } => {
+                let b = &keep[..kept as usize - 1];
+                let mut out = vec![kept as i128];
+                out.extend(b.chunks_exact(*size).flat_map(|e| leaves.iter().map(|l| get(e, l.at, &l.ty))));
+                Some(out)
+            }
         };
         let mut bufs = vec![];
         for (i, a) in c.iter().enumerate() {
             let Arg::Buf(Some(b)) = a else { continue };
             let now = unsafe { std::slice::from_raw_parts(ptrs[i], b.len()) };
-            bufs.push(self.values(i, now));
+            let mut now = now.to_vec();
+            if let Kind::Buf { leaves, size, .. } = &self.job.params[i].kind {
+                for l in leaves.iter().filter(|l| l.ty.is_ptr()) {
+                    for at in (0..b.len()).step_by(*size).map(|e| e + l.at) {
+                        let p = u64::from_le_bytes(now[at..at + 8].try_into().unwrap());
+                        now[at..at + 8].copy_from_slice(&(self.code(p, c, &ptrs) as u64).to_le_bytes());
+                    }
+                }
+                bufs.push(self.fields(&now, *size, leaves));
+            } else {
+                bufs.push(self.values(i, &now));
+            }
         }
         Ran::Fine(Seen { ret: out, bufs }, r.leaks)
+    }
+
+    fn linked(&self, i: usize) -> bool {
+        matches!(self.job.params[i].kind, Kind::Buf { linked: true, .. })
+    }
+
+    fn size(&self, i: usize) -> usize {
+        match &self.job.params[i].kind {
+            Kind::Buf { size, .. } => *size,
+            _ => 1,
+        }
+    }
+
+    /// A pointer as a number that means the same in every run: 0 for NULL, else the buffer
+    /// it leads into and how far.
+    fn code(&self, p: u64, c: &Case, ptrs: &[*mut u8]) -> i128 {
+        if p == 0 {
+            return 0;
+        }
+        for (i, a) in c.iter().enumerate() {
+            let (Arg::Buf(Some(b)), q) = (a, ptrs[i] as u64) else { continue };
+            if q != 0 && (q..=q + b.len() as u64).contains(&p) {
+                return ((i as i128 + 1) << 32) + (p - q) as i128;
+            }
+        }
+        LOST
+    }
+
+    fn fields(&self, b: &[u8], size: usize, leaves: &[Leaf]) -> Vec<i128> {
+        let one = |e: &[u8], l: &Leaf| match get(e, l.at, &l.ty) {
+            v if l.ty.is_ptr() && v == LOST as u64 as i128 => LOST,
+            v => v,
+        };
+        b.chunks_exact(size).flat_map(|e| leaves.iter().map(|l| one(e, l)).collect::<Vec<_>>()).collect()
     }
 
     fn values(&self, i: usize, b: &[u8]) -> Vec<i128> {
         match &self.job.params[i].kind {
             Kind::Buf { size, leaves, .. } => {
-                b.chunks_exact(*size).flat_map(|e| leaves.iter().map(|l| get(e, l.at, &l.ty))).collect()
+                let mut v = self.fields(b, *size, leaves);
+                for (k, v) in v.iter_mut().enumerate() {
+                    if let (Some(j), true) = (leaves[k % leaves.len()].to, *v > 0) {
+                        *v = ((j as i128 + 1) << 32) + (*v - 1) * self.size(j) as i128;
+                    }
+                }
+                v
             }
             _ => b.iter().map(|x| *x as i128).collect(),
         }
@@ -387,24 +587,52 @@ impl Rig {
             Some(p) => self.run(p, c, true, false),
             None => self.run(&self.checked, c, true, false),
         };
+        let mut a = a.clone();
         match again {
-            Ran::Fine(b, _) if b == *a => {}
+            // Returned memory may have parts that nobody set. They must not be compared.
+            Ran::Fine(b, _) if matches!(self.job.ret, Ret::Heap { .. }) && b.bufs == a.bufs => {
+                let Ret::Heap { leaves, .. } = &self.job.ret else { unreachable!() };
+                let (Some(x), Some(y)) = (&mut a.ret, &b.ret) else { unreachable!() };
+                if x.len() != y.len() || x[0] != y[0] {
+                    return Ran::Trap("using a variable or memory that was never set".into());
+                }
+                for (k, (x, y)) in x.iter_mut().zip(y).enumerate().skip(1).filter(|(_, (x, y))| x != y) {
+                    let mut raw = [0xAAu8; 8];
+                    let t = &leaves[(k - 1) % leaves.len()].ty;
+                    if *y != 0 || *x != get(&raw, 0, t) {
+                        return Ran::Trap("using a variable or memory that was never set".into());
+                    }
+                    raw.fill(0);
+                    *x = UNSET;
+                }
+            }
+            Ran::Fine(b, _) if b == a => {}
             Ran::Fine(..) => return Ran::Trap("using a variable or memory that was never set".into()),
             other => return other,
         }
         if let Some(f) = &self.fast {
             match self.run(f, c, false, false) {
-                Ran::Fine(b, _) if b == *a => {}
+                Ran::Fine(b, _) if a.is(&b) => {}
                 _ => return Ran::Trap("an answer that changes with the compiler's optimisation level".into()),
             }
         }
-        Ran::Fine(a.clone(), *leaks)
+        Ran::Fine(a, *leaks)
     }
 
     // ------------------------------------------------------------ words
 
     fn num(&self, v: i128, t: &Ty, text: bool) -> String {
         match t {
+            _ if v == UNSET => "(never set)".into(),
+            _ if v == LOST => "(elsewhere)".into(),
+            Ty::Ptr(_) if v == 0 => "NULL".into(),
+            Ty::Ptr(_) => {
+                let i = (v >> 32) as usize - 1;
+                let at = v & 0xffff_ffff;
+                format!("&{}[{}]", self.job.params[i].name, at / self.size(i) as i128)
+            }
+            Ty::Float(32) => format!("{:?}", decimal(v, t) as f32),
+            Ty::Float(_) => format!("{:?}", decimal(v, t)),
             Ty::Bool => (v != 0).to_string(),
             Ty::Int(IntTy { bits: 8, .. }) if text && (32..127).contains(&v) => format!("'{}'", v as u8 as char),
             Ty::Int(i) if *i == IntTy::new(32, false) && v > 0xffff => format!("0x{v:x}"),
@@ -412,38 +640,54 @@ impl Rig {
         }
     }
 
+    fn quoted(vals: &[i128]) -> String {
+        let b: Vec<u8> = vals.iter().take_while(|v| **v != 0).map(|v| *v as u8).collect();
+        format!("\"{}\"", b.iter().map(|b| std::ascii::escape_default(*b).to_string()).collect::<String>())
+    }
+
+    fn answer(&self, v: &[i128]) -> String {
+        match &self.job.ret {
+            Ret::Number(t) => self.num(v[0], t, false),
+            Ret::Inside => self.num(v[0], &Ty::Ptr(Box::new(Ty::Void)), false),
+            Ret::Text if v.is_empty() => "NULL".into(),
+            Ret::Text => Self::quoted(v),
+            Ret::Heap { .. } if v[0] == LOST => "a pointer to something else".into(),
+            Ret::Heap { .. } if v[0] == 0 => "NULL".into(),
+            Ret::Heap { leaves, .. } => self.elements(&v[1..], leaves),
+        }
+    }
+
     fn words(&self, vals: &[i128], i: usize) -> String {
         match &self.job.params[i].kind {
-            Kind::Text { .. } => {
-                let b: Vec<u8> = vals.iter().take_while(|v| **v != 0).map(|v| *v as u8).collect();
-                format!("\"{}\"", b.iter().map(|b| std::ascii::escape_default(*b).to_string()).collect::<String>())
-            }
-            Kind::Buf { leaves, .. } => {
-                let one = |e: &[i128]| match leaves.as_slice() {
-                    [l] => self.num(e[0], &l.ty, false),
-                    _ => {
-                        let mut out: Vec<String> = vec![];
-                        let mut k = 0;
-                        while k < e.len() {
-                            let base = leaves[k].name.split('[').next().unwrap();
-                            let n = leaves[k..].iter().take_while(|l| l.name.split('[').next() == Some(base)).count();
-                            let v: Vec<_> = (k..k + n).map(|j| self.num(e[j], &leaves[j].ty, false)).collect();
-                            out.push(if leaves[k].name.contains('[') {
-                                format!("{base}: [{}]", v.join(", "))
-                            } else {
-                                format!("{base}: {}", v.join(", "))
-                            });
-                            k += n;
-                        }
-                        format!("{{ {} }}", out.join(", "))
-                    }
-                };
-                let e: Vec<_> = vals.chunks(leaves.len().max(1)).map(one).collect();
-                let more = if e.len() > 24 { format!(", ... {} in all", e.len()) } else { String::new() };
-                format!("[{}{more}]", e.iter().take(24).cloned().collect::<Vec<_>>().join(", "))
-            }
+            Kind::Text { .. } => Self::quoted(vals),
+            Kind::Buf { leaves, .. } => self.elements(vals, leaves),
             Kind::Num { ty, .. } => self.num(vals[0], ty, true),
         }
+    }
+
+    fn elements(&self, vals: &[i128], leaves: &[Leaf]) -> String {
+        let one = |e: &[i128]| match leaves {
+            [l] => self.num(e[0], &l.ty, false),
+            _ => {
+                let mut out: Vec<String> = vec![];
+                let mut k = 0;
+                while k < e.len() {
+                    let base = leaves[k].name.split('[').next().unwrap();
+                    let n = leaves[k..].iter().take_while(|l| l.name.split('[').next() == Some(base)).count();
+                    let v: Vec<_> = (k..k + n).map(|j| self.num(e[j], &leaves[j].ty, false)).collect();
+                    out.push(if leaves[k].name.contains('[') {
+                        format!("{base}: [{}]", v.join(", "))
+                    } else {
+                        format!("{base}: {}", v.join(", "))
+                    });
+                    k += n;
+                }
+                format!("{{ {} }}", out.join(", "))
+            }
+        };
+        let e: Vec<_> = vals.chunks(leaves.len().max(1)).map(one).collect();
+        let more = if e.len() > 24 { format!(", ... {} in all", e.len()) } else { String::new() };
+        format!("[{}{more}]", e.iter().take(24).cloned().collect::<Vec<_>>().join(", "))
     }
 
     fn show(&self, c: &Case) -> String {
@@ -455,6 +699,7 @@ impl Rig {
                 match a {
                     Arg::Num(v) => format!("{n} = {}", self.words(&[*v], i)),
                     Arg::Buf(None) => format!("{n} = NULL"),
+                    Arg::Buf(Some(b)) if b.is_empty() && self.linked(i) => format!("{n} = NULL"),
                     Arg::Buf(Some(b)) => format!("{n} = {}", self.words(&self.values(i, b), i)),
                 }
             })
@@ -469,9 +714,9 @@ impl Rig {
     /// The result, plus only those buffers where the two sides disagree.
     fn say(&self, c: &Case, s: &Seen, other: Option<&Seen>) -> String {
         let mut out = vec![];
-        if let Some(r) = s.ret {
+        if let Some(r) = &s.ret {
             if other.is_none_or(|o| o.ret != s.ret || o.bufs == s.bufs) {
-                out.push(format!("returns {}", self.num(r, &self.job.ret, false)));
+                out.push(format!("returns {}", self.answer(r)));
             }
         }
         let bufs = c.iter().enumerate().filter(|(_, a)| matches!(a, Arg::Buf(Some(_))));
@@ -505,12 +750,18 @@ impl Rng {
         v[self.below(v.len() as u64) as usize]
     }
     fn number(&mut self, t: &Ty, lo: i128, hi: i128, hints: &[i128]) -> i128 {
+        if t.is_float() {
+            return self.decimal(t, lo, hi, hints);
+        }
         let Some(i) = t.int() else { return self.below(2) as i128 };
         for _ in 0..8 {
             let v = match self.below(20) {
                 0..=4 => self.below(20) as i128 - 3,
                 5..=7 => self.pick(&[i.min(), i.max(), 0, 1, -1, i.min() + 1, i.max() - 1, lo, hi]),
-                8..=11 if !hints.is_empty() => self.pick(hints) + self.below(3) as i128 - 1,
+                8..=11 if !hints.is_empty() => match self.pick(hints) {
+                    h if h >= 1 << 64 => f64::from_bits((h - (1 << 64)) as u64) as i64 as i128,
+                    h => h + self.below(3) as i128 - 1,
+                },
                 12..=14 => {
                     let p = 1i128 << self.below(i.bits as u64);
                     (p + self.below(3) as i128 - 1) * if self.chance(50) { -1 } else { 1 }
@@ -524,6 +775,35 @@ impl Rng {
         }
         let span = (hi - lo + 1).min(1 << 62) as u64;
         lo + self.below(span) as i128
+    }
+    /// `hints` are whole numbers; the decimal ones were added to them as bits above 2^64.
+    fn decimal(&mut self, t: &Ty, lo: i128, hi: i128, hints: &[i128]) -> i128 {
+        for _ in 0..8 {
+            let v = match self.below(20) {
+                0..=4 => self.below(20) as f64 - 3.0,
+                5..=7 => (self.below(4000) as f64 - 2000.0) / self.pick(&[2.0, 4.0, 10.0, 100.0]),
+                8 | 9 => {
+                    let tiny = if *t == Ty::Float(32) { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
+                    let max = if *t == Ty::Float(32) { f32::MAX as f64 } else { f64::MAX };
+                    let edges = [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, tiny, max, -max, tiny / 2.0];
+                    self.pick(&edges)
+                }
+                10..=12 if !hints.is_empty() => {
+                    let h = self.pick(hints);
+                    let h = if h >= 1 << 64 { f64::from_bits((h - (1 << 64)) as u64) } else { h as f64 };
+                    h + self.pick(&[0.0, 0.0, 1.0, -1.0, 0.001, -0.001])
+                }
+                13 | 14 => 2f64.powi(self.below(120) as i32 - 60) * self.pick(&[1.0, -1.0, 1.5]),
+                15 => decimal(self.next() as i128 & 0xffff_ffff_ffff_ffff, &Ty::Float(64)),
+                _ if hi < 1 << 99 => lo as f64 + (hi - lo) as f64 * (self.below(1 << 20) as f64 / (1 << 20) as f64),
+                _ => (self.below(1 << 30) as f64 - (1 << 29) as f64) / 1000.0,
+            };
+            let v = plain(bits_of(v, t), t);
+            if within(v, t, lo, hi) {
+                return v;
+            }
+        }
+        bits_of(lo.max(0).min(hi) as f64, t)
     }
     fn text(&mut self, hints: &[i128]) -> Vec<u8> {
         // Rarely, longer than an 8-bit index can count.
@@ -557,7 +837,60 @@ impl Rig {
         self.job
             .params
             .iter()
-            .any(|p| matches!(&p.kind, Kind::Buf { len, .. } if len.0.iter().any(|t| t.1.contains(&i))))
+            .any(|p| matches!(&p.kind, Kind::Buf { len, .. } if len.0.iter().any(|t| t.1.contains(&Size::Param(i)))))
+    }
+    fn is_field_length(&self, i: usize, leaf: usize) -> bool {
+        let me = Size::Field(i, leaf);
+        self.job
+            .params
+            .iter()
+            .any(|p| matches!(&p.kind, Kind::Buf { len, .. } if len.0.iter().any(|t| t.1.contains(&me))))
+    }
+
+    /// Joins `n` elements into one list or tree, as element numbers plus one.
+    fn join(&self, i: usize, n: usize, r: &mut Rng) -> Vec<u8> {
+        let Kind::Buf { size, leaves, .. } = &self.job.params[i].kind else { unreachable!() };
+        let mut b = vec![0u8; n * size];
+        let ways: Vec<&Leaf> = leaves.iter().filter(|l| l.to == Some(i)).collect();
+        // In which order the elements lie in memory. The first is where the argument points.
+        let mut order: Vec<usize> = (0..n).collect();
+        if r.chance(50) {
+            (2..n).for_each(|k| order.swap(k, 1 + r.below(k as u64) as usize));
+        }
+        let mut free: Vec<(usize, usize)> = vec![];
+        for (k, &e) in order.iter().enumerate() {
+            if k > 0 {
+                // Mostly bushy trees, sometimes long branches.
+                let at = if r.chance(70) { r.below(free.len() as u64) as usize } else { free.len() - 1 };
+                let (parent, way) = free.swap_remove(at);
+                set(&mut b[parent * size..], ways[way].at, &ways[way].ty, e as i128 + 1);
+            }
+            free.extend((0..ways.len()).map(|w| (e, w)));
+        }
+        b
+    }
+
+    /// Gives a tree values that grow from left to right, as search trees need.
+    fn sort_tree(&self, i: usize, b: &mut [u8], r: &mut Rng) {
+        let Kind::Buf { size, leaves, .. } = &self.job.params[i].kind else { unreachable!() };
+        let ways: Vec<&Leaf> = leaves.iter().filter(|l| l.to == Some(i)).collect();
+        let (Some(key), true) = (leaves.iter().find(|l| l.ty.int().is_some()), !b.is_empty()) else { return };
+        let (mut todo, mut v) = (vec![(0usize, false)], r.below(10) as i128 - 5);
+        while let Some((e, ready)) = todo.pop() {
+            if ready {
+                if (key.lo..=key.hi).contains(&v) {
+                    set(&mut b[e * size..], key.at, &key.ty, v);
+                }
+                v += 1 + r.below(3) as i128;
+                continue;
+            }
+            let next = |w: &&Leaf| (get(&b[e * size..], w.at, &w.ty) as usize).checked_sub(1);
+            for w in ways.iter().skip(1).rev() {
+                todo.extend(next(w).map(|x| (x, false)));
+            }
+            todo.push((e, true));
+            todo.extend(next(&ways[0]).map(|x| (x, false)));
+        }
     }
 
     fn make(&self, r: &mut Rng) -> Case {
@@ -604,27 +937,51 @@ impl Rig {
                         Arg::Buf(Some(t))
                     }
                 }
+                Kind::Buf { linked: true, .. } => {
+                    let n = match r.below(20) {
+                        0 => 30 + r.below(100),
+                        1..=9 => r.below(5),
+                        _ => r.below(12),
+                    };
+                    Arg::Buf(Some(self.join(i, n as usize, r)))
+                }
                 Kind::Buf { null, .. } => Arg::Buf(if *null && r.chance(3) { None } else { Some(vec![]) }),
             });
         }
-        self.fit(&mut c);
         for i in 0..c.len() {
+            // Memory behind a field is as long as the field says, and that is known by now.
+            self.fit(&mut c);
             let Kind::Buf { size, leaves, .. } = &ps[i].kind else { continue };
             let Arg::Buf(Some(b)) = &mut c[i] else { continue };
             let style = r.below(6);
             let same = r.next() as i128;
             for (k, e) in b.chunks_exact_mut(*size).enumerate() {
-                for l in leaves {
+                for (x, l) in leaves.iter().enumerate() {
+                    if l.ty.is_ptr() {
+                        if l.to.is_some_and(|j| j != i) {
+                            set(e, l.at, &l.ty, 1);
+                        }
+                        continue;
+                    }
                     let v = match style {
+                        _ if self.is_field_length(i, x) => {
+                            let n = if r.chance(4) { -1 } else { r.below(24) as i128 };
+                            n.clamp(l.lo, l.hi)
+                        }
+                        0..=2 if l.ty.is_float() => bits_of(r.below(5) as f64, &l.ty),
+                        3 | 4 if l.ty.is_float() => r.number(&l.ty, l.lo, l.hi, &self.job.hints),
                         0 | 1 => r.below(5) as i128,
                         2 => k as i128 * 2 + r.below(2) as i128,
                         3 => l.ty.int().map_or(same & 1, |i| i.wrap(same)),
                         4 if l.lo < 0 => r.below(200) as i128 - 100,
                         _ => r.number(&l.ty, l.lo, l.hi, &self.job.hints),
                     };
-                    let v = if (l.lo..=l.hi).contains(&v) { v } else { r.number(&l.ty, l.lo, l.hi, &self.job.hints) };
+                    let v = if within(v, &l.ty, l.lo, l.hi) { v } else { r.number(&l.ty, l.lo, l.hi, &self.job.hints) };
                     set(e, l.at, &l.ty, v);
                 }
+            }
+            if self.linked(i) && leaves.iter().filter(|l| l.to == Some(i)).count() == 2 && r.chance(50) {
+                self.sort_tree(i, b, r);
             }
         }
         // Look for something that is really in the buffer.
@@ -635,10 +992,11 @@ impl Rig {
             }
             for (j, q) in ps.iter().enumerate() {
                 let (Kind::Buf { leaves, size, .. }, Arg::Buf(Some(b))) = (&q.kind, &c[j]) else { continue };
-                if leaves.len() == 1 && leaves[0].ty == *ty && !b.is_empty() {
+                let same = leaves.iter().find(|l| l.ty == *ty).filter(|_| leaves.len() == 1 || self.linked(j));
+                if let (Some(l), false) = (same, b.is_empty()) {
                     let k = r.below((b.len() / size) as u64) as usize;
-                    let v = get(b, k * size, ty);
-                    if (*lo..=*hi).contains(&v) {
+                    let v = get(b, k * size + l.at, ty);
+                    if within(v, ty, *lo, *hi) {
                         c[i] = Arg::Num(v);
                     }
                     break;
@@ -657,6 +1015,18 @@ impl Rig {
             }
             let i = r.below(c.len() as u64) as usize;
             match (&mut c[i], &self.job.params[i].kind) {
+                (Arg::Num(v), Kind::Num { ty: ty @ Ty::Float(_), lo, hi }) => {
+                    let d = decimal(*v, ty);
+                    let n = match r.below(4) {
+                        0 => r.number(ty, *lo, *hi, &self.job.hints),
+                        1 => bits_of(d * r.pick(&[2.0, 0.5, -1.0, 1.0001]), ty),
+                        _ => bits_of(d + r.pick(&[1.0, -1.0, 0.25, -0.01]), ty),
+                    };
+                    let n = plain(n, ty);
+                    if within(n, ty, *lo, *hi) {
+                        *v = n;
+                    }
+                }
                 (Arg::Num(v), Kind::Num { ty, lo, hi }) => {
                     let n = if r.chance(60) {
                         *v + r.below(5) as i128 - 2
@@ -679,8 +1049,16 @@ impl Rig {
                 (Arg::Buf(Some(b)), Kind::Buf { size, leaves, .. }) if !b.is_empty() => {
                     let k = r.below((b.len() / size) as u64) as usize * size;
                     let l = &leaves[r.below(leaves.len() as u64) as usize];
-                    let v = r.number(&l.ty, l.lo, l.hi, &self.job.hints);
-                    set(&mut b[k..k + size], l.at, &l.ty, v);
+                    if !l.ty.is_ptr() {
+                        let v = r.number(&l.ty, l.lo, l.hi, &self.job.hints);
+                        let long = self.is_field_length(i, leaves.iter().position(|x| x.at == l.at).unwrap());
+                        set(
+                            &mut b[k..k + size],
+                            l.at,
+                            &l.ty,
+                            if long { v.clamp(l.lo.max(-1), l.hi.min(300)) } else { v },
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -693,6 +1071,18 @@ impl Rig {
 
     /// Small numbers are simple, and so are the ends of a type's range.
     fn cost(v: i128, t: &Ty) -> i128 {
+        if t.is_float() {
+            let d = decimal(v, t);
+            return match d {
+                _ if !d.is_finite() => 5000,
+                _ if d == 0.0 => d.is_sign_negative() as i128,
+                _ if d.fract() == 0.0 && d.abs() < 1e6 => d.abs() as i128 * 2 + (d < 0.0) as i128,
+                _ => 2000 + format!("{d:?}").len() as i128 * 100 + d.abs().min(99.0) as i128,
+            };
+        }
+        if t.is_ptr() {
+            return (v != 0) as i128;
+        }
         match t.int() {
             Some(i) if i.bits > 8 && (v == i.min() || v == i.max()) && v != 0 => 500,
             _ => v.abs() * 2 + (v < 0) as i128,
@@ -740,9 +1130,8 @@ impl Rig {
             for i in 0..c.len() {
                 match (&c[i], &self.job.params[i].kind) {
                     (Arg::Num(v), Kind::Num { lo, hi, ty }) => {
-                        let (min, max) = ty.int().map_or((0, 1), |i| (i.min(), i.max()));
-                        for n in [0, v / 16, v / 2, v - v.signum() * 8, v - v.signum(), -v, min, max] {
-                            if (*lo..=*hi).contains(&n) {
+                        for n in simpler(*v, ty) {
+                            if within(n, ty, *lo, *hi) {
                                 alter(&|d| d[i] = Arg::Num(n));
                             }
                         }
@@ -763,11 +1152,31 @@ impl Rig {
                             });
                         }
                     }
-                    (Arg::Buf(Some(b)), Kind::Buf { size, leaves, len, .. }) => {
+                    (Arg::Buf(Some(b)), Kind::Buf { size, leaves, len, linked, .. }) => {
                         let n = b.len() / size;
+                        for k in (0..n.min(64)).filter(|_| *linked) {
+                            // Take element `k` out. Whatever led to it now leads where it led first.
+                            let first = leaves.iter().find(|l| l.to == Some(i)).unwrap();
+                            let next = get(&b[k * size..], first.at, &first.ty) as usize;
+                            if k == 0 && next != 2 && n > 1 {
+                                continue;
+                            }
+                            alter(&|d| {
+                                let Arg::Buf(Some(b)) = &mut d[i] else { return };
+                                for e in (0..n).filter(|e| *e != k) {
+                                    for l in leaves.iter().filter(|l| l.to == Some(i)) {
+                                        let mut p = get(&b[e * size..], l.at, &l.ty) as usize;
+                                        p = if p == k + 1 { next } else { p };
+                                        p -= (p > k + 1) as usize;
+                                        set(&mut b[e * size..], l.at, &l.ty, p as i128);
+                                    }
+                                }
+                                b.drain(k * size..(k + 1) * size);
+                            });
+                        }
                         // Dropping an element means one less in the length parameter.
                         if let [(_, ps)] = len.0.as_slice() {
-                            if let [p] = ps.as_slice() {
+                            if let [Size::Param(p)] = ps.as_slice() {
                                 for k in 0..n.min(64) {
                                     alter(&|d| {
                                         if let Arg::Buf(Some(b)) = &mut d[i] {
@@ -783,9 +1192,10 @@ impl Rig {
                         for k in 0..(n * leaves.len()).min(64) {
                             let (e, l) = (k / leaves.len() * size, &leaves[k % leaves.len()]);
                             let v = get(&b[e..], l.at, &l.ty);
-                            let (min, max) = l.ty.int().map_or((0, 1), |i| (i.min(), i.max()));
-                            for m in [0, v / 16, v / 2, v - v.signum(), -v, min, max] {
-                                if m != v && (l.lo..=l.hi).contains(&m) {
+                            // Cutting a pointer to other memory would break what the function was promised.
+                            let kept = l.ty.is_ptr() && l.to != Some(i);
+                            for m in simpler(v, &l.ty).into_iter().filter(|_| !kept) {
+                                if m != v && (l.ty.is_ptr() || within(m, &l.ty, l.lo, l.hi)) {
                                     alter(&|d| {
                                         if let Arg::Buf(Some(b)) = &mut d[i] {
                                             set(&mut b[e..], l.at, &l.ty, m)
@@ -861,6 +1271,8 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
         (New::C { plain, index, .. }, None) => Some(Lib::c(plain, *index)?),
         _ => None,
     };
+    let mut job = job;
+    job.hints.extend(job.decimals.iter().map(|d| *d as i128 + (1 << 64)));
     let arenas = job.params.iter().map(|_| Arena::new()).collect();
     let rig = Rig { job, checked, plain, fast, new, arenas };
     let started = Instant::now();
@@ -959,6 +1371,9 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     rig.run(p, &c, false, true);
                     SINCE.store(0, Ordering::SeqCst);
                 }
+                if want.lost() {
+                    return Err("a pointer ends up somewhere the tester cannot follow".into());
+                }
                 if rig.plain.as_ref().or(cover.as_ref()).is_some_and(|p| p.fresh()) && good.len() < 200 {
                     good.push(c.clone());
                 }
@@ -970,7 +1385,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     }
                 }
                 let Some(got) = new_run(&c, &o, true) else { continue };
-                if matches!(&got, Ran::Fine(g, _) if *g == want) {
+                if matches!(&got, Ran::Fine(g, _) if want.is(g)) {
                     o.agreed += 1;
                     continue;
                 }
@@ -979,7 +1394,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                 } else {
                     rig.shrink(c, &|c| match rig.old(c) {
                         Ran::Fine(want, _) => match new_run(c, &o, true) {
-                            Some(Ran::Fine(g, _)) => g != want,
+                            Some(Ran::Fine(g, _)) => !want.is(&g),
                             _ => true,
                         },
                         _ => false,
@@ -1004,7 +1419,8 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
     Ok(o)
 }
 
-unsafe extern "C" fn dummy(_: *mut c_void, _: *const u64, _: i64, _: i32, _: i32, _: *mut Report) -> u64 {
+#[rustfmt::skip]
+unsafe extern "C" fn dummy(_: *mut c_void, _: *const u64, _: i64, _: i32, _: i32, _: i32, _: *mut u8, _: u32, _: *mut Report) -> u64 {
     0
 }
 

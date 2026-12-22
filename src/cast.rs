@@ -70,6 +70,8 @@ pub enum Ty {
     Void,
     Bool,
     Int(IntTy),
+    /// 32 or 64 bits.
+    Float(u8),
     Ptr(Box<Ty>),
     Array(Box<Ty>, usize),
     Struct(String),
@@ -82,6 +84,9 @@ impl Ty {
         } else {
             None
         }
+    }
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::Float(_))
     }
     pub fn is_ptr(&self) -> bool {
         matches!(self, Ty::Ptr(_))
@@ -138,6 +143,8 @@ pub enum UnOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastKind {
     Int,
+    /// From or to a floating-point number.
+    Float,
     ToBool,
     Decay,
     Null,
@@ -156,6 +163,7 @@ pub struct Expr {
 #[derive(Clone, Debug)]
 pub enum Ek {
     Int(i128),
+    Float(f64),
     Char(i128),
     Str(Vec<u8>),
     Var(DeclId, String),
@@ -234,8 +242,12 @@ pub struct Function {
     pub params: Vec<Var>,
     pub body: Vec<Stmt>,
     pub line: u32,
+    /// The header it stands in; empty for the main file.
+    pub file: String,
     /// Source text, exactly as written.
     pub text: String,
+    /// The `reforge:` words in the comment above it.
+    pub words: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -262,13 +274,13 @@ pub struct Refusal {
 pub struct Refused {
     pub name: String,
     pub line: u32,
+    pub file: String,
     pub text: String,
     pub refusal: Refusal,
 }
 
 #[derive(Debug, Default)]
 pub struct Program {
-    pub source: String,
     pub structs: Vec<StructDef>,
     pub consts: Vec<Var>,
     pub functions: Vec<Function>,
@@ -281,6 +293,7 @@ pub fn layout(t: &Ty, structs: &[StructDef]) -> Option<(usize, usize)> {
         Ty::Void => return None,
         Ty::Bool => (1, 1),
         Ty::Int(i) => (i.bits as usize / 8, i.bits as usize / 8),
+        Ty::Float(b) => (*b as usize / 8, *b as usize / 8),
         Ty::Ptr(_) => (8, 8),
         Ty::Array(e, n) => {
             let (s, a) = layout(e, structs)?;
