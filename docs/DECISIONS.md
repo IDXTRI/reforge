@@ -13,7 +13,7 @@ Looked at on 22 December 2026. Figures are the projects' own, from their pages o
 | [Ghidra](https://github.com/NationalSecurityAgency/ghidra) | Turns machine code into readable pseudocode, for many processors | No behaviour test of its own that we found |
 | [LLM4Decompile](https://github.com/albertan017/LLM4Decompile) | Language models that turn machine code into C | Runs the result; its best listed model reaches 64.9% |
 
-These are far larger in what they accept. c2rust handles real C99 programs, and Ghidra handles whole executables. REFORGE handles a small part of C and simple functions.
+These are far larger in what they accept. c2rust handles real C99 programs, and Ghidra handles whole executables. REFORGE handles a part of C and small functions.
 
 What we do differently:
 
@@ -33,13 +33,17 @@ R2C2 gives stronger answers than we do: it proves, we test.
 | Allow a list, refuse the rest | A list of forbidden things always misses one |
 | Refuse one function, not the whole file | The rest of the file is still useful |
 | Keep `unsafe` as a visible second choice | Honest, and it can be counted. The alternative is refusing pointer-heavy code |
-| Refuse `switch` cases that fall through | Rust's `match` has no equivalent, and copying code is easy to get wrong |
-| Lengths in a comment | It stays with the code, and the C compiler ignores it |
-| Stop at 1.5 seconds per function | Enough for 20,000 inputs on most functions, and the whole sample set takes about 10 seconds |
+| A `switch` case that falls into the next one becomes named blocks, one inside the other | Rust's `match` has no equivalent, and copying code is easy to get wrong. We refused it at first, but real code uses it too often |
+| Lengths in a comment, or in an `.about` file | A comment stays with the code. The file is for C that should not be edited, such as BLAKE3 |
+| Function pointers may be passed on, never called | We would have to guess what is at the other end |
+| Stop at 1.5 seconds per function | Enough for 20,000 inputs on most functions, and the whole sample set takes about 20 seconds |
+| Try again with small numbers when a function takes too long | A recursive function can run for hours on a large number. The report says it was done |
+| `goto` in recovered C as the last choice | Correct and a little ugly is better than nothing |
 | `iced-x86` for decoding | A well-known MIT decoder. Decoding x86 by hand is a project of its own |
 | Our own reader for the exe format | Only sections and the entry point are needed |
+| Choose what to add by counting refusals in stb, BLAKE3 and Lua | Real code shows what is missing better than guessing does |
 | Load the exe without starting it | Its functions can be called without running the program |
 | Recovered names are `f_` and the address | An invented name would look like knowledge |
 | One HTML file for the report | Opens anywhere, needs no server, sends nothing |
-| Stitching as the look of the report | Mending is what the tool does. The seam shows the result at a glance |
+| A weld as the look of the report | It fits the name. It cools into a full bead when old and new match, stays as a few spots when nobody could check, and is a hot crack when they differ |
 | Three crates only: `serde`, `serde_json`, `iced-x86` | Less to trust and less to build |

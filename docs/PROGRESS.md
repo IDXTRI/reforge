@@ -11,42 +11,52 @@ Done:
 - [x] Exe to C for simple functions
 - [x] Report page, tests, documents
 
+Second round, the same day:
+
+- [x] Counted refusals in real C and added what was missing most: linked structs, globals, decimals, unions, `switch` cases that fall through
+- [x] BLAKE3's portable C as a sample, unchanged
+- [x] Exe to C: calls, recursion, the stack, tables, 16-byte registers
+- [x] A new look for the report
+
 ## Where the numbers come from
 
-Run from the project folder after `cargo build --release` and `reforge build samples/lost.c -o out/lost.exe`.
+Run from the project folder after `cargo build --release`, `reforge build samples/lost.c -o out/lost.exe` and `reforge build samples/deeper.c -o out/deeper.exe`.
 
 | Number | Command |
 |---|---|
-| 54 and 13 sample functions, `unsafe` counts | `reforge report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/mistakes.c samples/hard.c out/lost.exe` |
-| 2,000 random C functions | `reforge fuzz 200 --cases 3000 --seed S`, S from 1 to 10 |
-| 1,112 random exe functions | `reforge fuzz 200 --cases 3000 --exe O1 --seed S`, S from 1 to 4; `--exe O2 --seed 5`; `--exe Os --seed 6` |
-| 484 planted, Rust | `reforge plant samples/F.c` for numbers (94, 88 caught), text (124, 118), buffers (179, 162), records (87, 72) |
-| 127 planted, recovered C | `reforge plant out/lost.exe` |
+| 92 and 27 sample functions, `unsafe` counts | `reforge report` with the nine C files and two exes shown in the README |
+| 2,400 random C functions | `reforge fuzz 200 --cases 3000 --seed S`, S from 1 to 12 |
+| 16,573 random exe functions | `reforge fuzz 200 --cases 3000 --exe L --seed S`, L is O1, O2 and Os, S is 1 to 4, 21 to 26 and 31 to 50 |
+| 970 planted, Rust | `reforge plant` on numbers (94, 88 caught), text (124, 118), buffers (179, 162), records (87, 72), decimals (44, 39), linked (88, 79), hard (90, 77), blake3_portable (264, 251) |
+| 445 planted, recovered C | `reforge plant` on `out/lost.exe` (207, 190) and `out/deeper.exe` (238, 223) |
+| 1,622 real functions | `reforge survey` on ten stb headers, each in a `.c` file that switches on its code (c_lexer, divide, dxt, easy_font, hexwave, image, image_write, perlin, rect_pack, truetype); on `blake3.c`, `blake3_portable.c` and `blake3_dispatch.c`; and on `l*.c` of Lua |
 
 Random exe functions, by compiler setting:
 
 | Setting | Functions left in the exe | Recovered and match | Differ | Refused | No defined input |
 |---|---|---|---|---|---|
-| `-O1` | 740 | 570 | 0 | 168 | 2 |
-| `-O2` | 188 | 128 | 0 | 59 | 1 |
-| `-Os` | 184 | 131 | 0 | 52 | 1 |
+| `-O1` | 5,525 | 5,455 | 0 | 10 | 60 |
+| `-O2` | 5,524 | 5,435 | 0 | 18 | 71 |
+| `-Os` | 5,524 | 5,441 | 0 | 20 | 63 |
 
-Each run writes 200 functions. The compiler leaves some of them out, so fewer are in the exe.
+These are the same 30 programs at three settings. Each has 200 functions. The compiler leaves some of them out, so fewer are in the exe.
+
+Earlier runs of some of these seeds did show differences. They were mistakes in REFORGE, which were fixed. Then everything was run again, together with seeds it had not seen. The last ten, 41 to 50, were new and found nothing.
 
 The number of inputs compared can change a little between runs, because there is a time limit.
 
-Tests: `cargo test --release` runs 13 tests. They passed in 8 seconds.
+Tests: `cargo test --release` runs 20 tests. They passed in 14 seconds.
 
 ## What does not work yet
 
-- Linked lists, trees and other pointers inside structs
-- Floating point
-- Global variables that change
-- Exe functions that call others, use the stack, read tables, or hold structs
+- C spread over several files
+- Calls through pointers, `goto`, bit-fields, a variable number of arguments
+- Decimals, changing global variables and arrays of pointers in an exe. Of the four functions in the exe made from `samples/blake3/as_exe.c`, two match and two are refused for such reasons
 - Linux and macOS
 
 ## Ideas for later
 
-1. Try it on a small, openly licensed C library and count what is refused. This would show best what to add next.
-2. Stack variables and calls between functions in the exe half.
-3. `switch` fall-through and global variables in the C half.
+1. Read several C files together. Calls into other files are the most common reason for a refusal.
+2. Test some of the translated stb functions, not only count them.
+3. Try exes from other compilers, such as MSVC and GCC.
+4. Decimals in the exe half.

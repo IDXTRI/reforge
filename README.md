@@ -5,7 +5,7 @@ Renews old C code, then tests that the new code behaves the same.
 It has two ways in and one tester behind both:
 
 - **C to Rust.** You have the C source. REFORGE writes Rust that is safe wherever it can be.
-- **Exe to C.** The source is lost and only an exe is left. REFORGE reads simple functions back out of the machine code as readable C. That C can then go on to Rust.
+- **Exe to C.** The source is lost and only an exe is left. REFORGE reads small functions back out of the machine code as readable C. That C can then go on to Rust.
 
 ![The report page](assets/report.png)
 
@@ -25,28 +25,39 @@ Many old programs contain inputs for which C has no defined answer, such as read
 
 ## Results
 
-Measured on 22 December 2026 with clang 19.1.5 and Rust 1.98.1 on Windows 11. The programs are our own, written for this project. The command for each number is in [docs/PROGRESS.md](docs/PROGRESS.md).
+Measured on 22 December 2026 with clang 19.1.5 and Rust 1.98.1 on Windows 11. The command for each number is in [docs/PROGRESS.md](docs/PROGRESS.md).
 
 | | Functions | Match on the tested inputs | Differ | Could not be checked |
 |---|---|---|---|---|
-| C to Rust, our six sample files | 54 | 44 | 0 | 10 |
-| C to Rust, random programs | 2,000 | 1,999 | 0 | 1 |
-| Exe to C, our sample exe | 13 | 11 | 0 | 2 |
-| Exe to C, random programs | 1,112 | 829 | 0 | 283 |
+| C to Rust, our eight sample files | 74 | 66 | 0 | 8 |
+| C to Rust, the portable C core of [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), unchanged | 18 | 17 | 0 | 1 |
+| C to Rust, random programs | 2,400 | 2,399 | 0 | 1 |
+| Exe to C, our two sample exes | 27 | 27 | 0 | 0 |
+| Exe to C, random programs at three compiler settings | 16,573 | 16,331 | 0 | 242 |
 
-- **Unsafe Rust:** 3 of the 47 sample functions that were translated still use `unsafe` (48 of 502 lines).
-- **The 10 unchecked samples:** 7 are refused on purpose (`samples/hard.c`), and 3 have memory mistakes that the Rust compiler itself rejects.
-- **The 283 unchecked random exe functions:** 279 are refused with a reason. The other 4 have no input with a defined answer.
-- The random programs use only C that REFORGE supports, so they test whether its translations are right. They don't show how much real-world C it can handle.
+- **Unsafe Rust:** 15 of the 88 sample functions that were translated still use `unsafe` (178 of 993 lines).
+- **The 8 unchecked samples:** 4 are refused, 3 have memory mistakes that the Rust compiler itself rejects, and 1 is translated but keeps a hidden value the tester cannot reach.
+- **The 242 unchecked random exe functions:** 48 are refused with a reason. The other 194 have no input with a defined answer.
+- The random programs use only C that REFORGE supports, so they test whether its translations are right. They don't show how much real C it can handle. The next table does.
+
+**How much real C can it translate?** We gave it three openly licensed C projects and counted. This only counts translations. These functions were not tested, apart from the BLAKE3 file above.
+
+| Project | Functions | To safe Rust | To unsafe Rust | Refused |
+|---|---|---|---|---|
+| stb, ten of its headers | 486 | 105 | 164 | 217 |
+| BLAKE3 1.8.7, three files | 76 | 46 | 6 | 24 |
+| Lua 5.4.9 | 1,060 | 43 | 114 | 903 |
+
+That is 478 of 1,622, or 29%. The most common reason, for 544 of the 1,144 refused, is a call to something in another file. REFORGE reads one file at a time.
 
 **Does the tester notice mistakes?** We planted small ones in correct code and ran it again:
 
 | | Planted | Caught | Survived |
 |---|---|---|---|
-| Wrong Rust | 484 | 440 | 44 |
-| Wrong recovered C | 127 | 119 | 8 |
+| Wrong Rust | 970 | 886 | 84 |
+| Wrong recovered C | 445 | 413 | 32 |
 
-We read all 52 survivors one by one. None gives a different answer on an input the test can make. An example is `>` in place of `>=` when finding a maximum. [docs/DESIGN.md](docs/DESIGN.md#the-survivors) lists them.
+The 116 survivors were read one by one. None gives a different answer on an input the test can make. An example is `>` in place of `>=` when finding a maximum. [docs/DESIGN.md](docs/DESIGN.md#the-survivors) lists them.
 
 ## Try it
 
@@ -58,19 +69,25 @@ You need Windows, [Rust](https://rustup.rs) and clang. Clang comes with Visual S
    cargo build --release
    ```
 
-2. Make the sample exe:
+2. Make the first sample exe:
 
    ```powershell
    .\target\release\reforge build samples/lost.c -o out/lost.exe
    ```
 
-3. Check everything and write the report. This takes about 10 seconds:
+3. Make the second one:
 
    ```powershell
-   .\target\release\reforge report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/mistakes.c samples/hard.c out/lost.exe
+   .\target\release\reforge build samples/deeper.c -o out/deeper.exe
    ```
 
-4. Open `out/report.html`.
+4. Check everything and write the report. This takes about 20 seconds:
+
+   ```powershell
+   .\target\release\reforge report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/decimals.c samples/linked.c samples/mistakes.c samples/hard.c samples/blake3/blake3_portable.c out/lost.exe out/deeper.exe
+   ```
+
+5. Open `out/report.html`.
 
 Other commands:
 
@@ -79,6 +96,7 @@ Other commands:
 | `reforge translate FILE.c` | Prints the Rust, without testing it |
 | `reforge check FILE.c` | Translates and tests |
 | `reforge check FILE.c --rust MINE.rs` | Tests Rust you wrote yourself against the C |
+| `reforge survey FILE.c` | Counts what it can translate, and what stops the rest |
 | `reforge recover FILE.exe` | Recovers C from an exe and tests it |
 | `reforge plant FILE` | Plants mistakes and counts how many the tester finds |
 | `reforge fuzz N` | Writes N random C functions and checks them. Add `--exe O1` to go through an exe |
@@ -98,24 +116,44 @@ C does not say how long a buffer is, so you can write it in a comment above the 
 /* reforge: a[n] s:str x:0..100 */
 ```
 
+If you don't want to touch the C, put the same notes in a file next to it, as in `samples/blake3/blake3_portable.about`.
+
 And from machine code, with the compiler's trick for dividing by 10 undone:
 
 ![Machine code on the left, recovered C on the right](assets/recovered.png)
 
 ## What it supports
 
-**C to Rust:** whole numbers of every size, `if`, `for`, `while`, `do`, `switch`, arrays, structs, strings, pointers used as buffers, references or cursors, `malloc`, `calloc` and `free` inside one function, and a few library calls (`strlen`, `memset`, `memcpy`, `abs`).
+**C to Rust**
 
-**Refused with a message:** floating point, `goto`, unions, bit-fields, function pointers, pointers inside structs (linked lists, trees), changing global variables, `static` variables inside functions, `volatile`, returning pointers, `printf` and other outside calls, `switch` cases that fall into the next one, and anything else not on the list.
+- Whole numbers of every size, and decimals (`float`, `double`)
+- `if`, `for`, `while`, `do`, and `switch`, also when a case falls into the next one
+- Arrays, structs, strings, and pointers used as buffers, references or cursors
+- Linked lists, trees, unions, and memory read as another type. These use `unsafe`
+- Global variables, returned pointers, `malloc`, `calloc`, `realloc` and `free`
+- Some library calls: `strlen`, `strcmp`, `memset`, `memcpy`, `memmove`, `memcmp`, `abs`, `sqrt`, `floor` and a few like them
 
-**Exe to C:** 64-bit Windows functions that keep everything in registers and take up to four arguments. Refused: calls to other functions, variables on the stack, floating point and SSE, tables stored in the exe, structs, and jumps that don't fit into loops and ifs.
+Refused with a message: `goto`, calls through pointers, bit-fields, `volatile`, a variable number of arguments, `printf` and other outside calls, `sin` and other functions whose last digit depends on the library, and anything else not on the list.
+
+**Exe to C**
+
+- 64-bit Windows functions, with any number of whole-number or pointer arguments
+- Calls between functions, and recursion
+- Variables and arrays on the stack
+- Tables stored in the exe, and `switch` jump tables
+- 16-byte registers, when they hold whole numbers
+- Division by a constant, turned back from the compiler's multiplication into `/` and `%`
+
+Refused with a message: decimals, global variables that change, calls into Windows or through pointers, and arrays of pointers. A jump that fits no loop or `if` becomes a `goto`, so that function can't go on to Rust.
 
 ## Limits
 
-- It is a first version, tried only on small programs we wrote. It has not been run on a real old codebase.
+- It is young. On real C it still refuses most functions, and it reads one file at a time.
+- The exe half has been tried only on exes we built ourselves with clang. Exes from other compilers are untested.
 - Windows only for now.
 - Names and comments are not in an exe. They are gone for good, so recovered functions get names such as `f_1110`.
-- For a recovered function, buffer lengths are guessed from its arguments. You can correct them with `--about`.
+- For a recovered function, the lengths of buffers and tables are guesses. You can correct buffer lengths with `--about`.
+- A function that takes too long on large numbers is tested with whole numbers up to 24 only. The report says so.
 - Inputs are tried for at most 1.5 seconds per function by default.
 
 ## Use it on your own code
@@ -128,4 +166,4 @@ Use REFORGE only on software you wrote or have permission to work on. It has not
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The fonts in `assets/fonts` are under the SIL Open Font License, see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+MIT, see [LICENSE](LICENSE). The files in `samples/blake3` come from the BLAKE3 project under CC0, see [their README](samples/blake3/README.md). The fonts in `assets/fonts` are under the SIL Open Font License, see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).

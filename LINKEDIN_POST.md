@@ -5,17 +5,18 @@ Old C code still runs everywhere, and rewriting it is risky: how do you know the
 I built REFORGE to look at that question. It has two ways in:
 
 - C source goes in, Rust comes out, safe wherever possible
-- An exe with no source goes in, readable C comes out, for simple functions
+- An exe with no source goes in, readable C comes out, for small functions
 
 Behind both is the same tester. It runs the old and the new version on thousands of inputs and shows the smallest one where they differ. If the old C has no defined answer for an input, such as reading past the end of a buffer, it names the mistake instead of raising a false alarm.
 
-What I measured, on programs written for this project:
+What I measured:
 
-- 2,000 random C functions translated to Rust: 1,999 match on the tested inputs, 0 differ, 1 could not be checked
-- 1,112 random functions compiled to an exe: 829 recovered and matching, 0 differ, the rest refused or not checkable
-- 611 mistakes planted on purpose to test the tester: 559 caught. I went through the other 52 by hand, and none changes an answer on an input the test can make
+- 2,400 random C functions translated to Rust: 2,399 match on the tested inputs, 0 differ, 1 could not be checked
+- 30 random programs compiled to exes at three settings, 16,573 functions: 16,331 recovered and matching, 0 differ, the rest refused or not checkable
+- The portable C core of BLAKE3, a real hash library: 17 of 18 functions match
+- 1,415 mistakes planted on purpose to test the tester: 1,299 caught. The other 116 were read one by one, and none changes an answer on an input the test can make
 
-It is a test, not a proof. It supports a small part of C, and refuses the rest with a reason instead of guessing.
+It is a test, not a proof. On real C projects it still refuses most functions (it translated 29% of stb, BLAKE3 and Lua), and it says why instead of guessing.
 
 My favourite moment: a planted bug that my own tester missed. It never tried numbers that appear only in the new code. Now it does.
 
