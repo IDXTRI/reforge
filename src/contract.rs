@@ -26,6 +26,15 @@ pub struct Leaf {
     pub name: String,
     /// For a pointer: which buffer it leads into. Otherwise it is NULL in every test.
     pub to: Option<usize>,
+    /// For a pointer: what lies behind it, as a place in the list of shapes.
+    pub points: Option<usize>,
+}
+
+/// One element of memory that is found by following a pointer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Shape {
+    pub size: usize,
+    pub leaves: Vec<Leaf>,
 }
 
 /// Stands for "any" as the bounds of a floating-point number.
@@ -57,6 +66,8 @@ pub struct Param {
     pub name: String,
     /// Not an argument itself: memory that a field of another one points to.
     pub inner: bool,
+    /// Not an argument either, but a global variable: its place in the list.
+    pub global: Option<usize>,
     pub kind: Kind,
 }
 
@@ -95,6 +106,21 @@ fn leaves(t: &Ty, at: usize, name: &str, structs: &[StructDef], out: &mut Vec<Le
         }
         Ty::Struct(s) => {
             let Some(d) = structs.iter().find(|d| &d.name == s) else { return };
+            if d.union {
+                // Which part is in use is not known, so it is a row of bytes, unless one part
+                // is a pointer: no byte pattern is a sensible address.
+                let mut parts = vec![];
+                d.fields.iter().for_each(|f| leaves(&f.ty, 0, "", structs, &mut parts));
+                let byte = Ty::Int(IntTy::new(8, false));
+                let bad = parts.iter().any(|l| l.ty.is_ptr() || l.ty == Ty::Void || l.ty == Ty::Bool);
+                let n = if bad { 1 } else { layout(t, structs).map_or(0, |l| l.0) };
+                for i in 0..n {
+                    let ty = if bad { Ty::Void } else { byte.clone() };
+                    let name = format!("{name}[{i}]");
+                    out.push(Leaf { at: at + i, ty, lo: 0, hi: 255, name, to: None, points: None });
+                }
+                return;
+            }
             let mut off = 0usize;
             for f in &d.fields {
                 let Some((s, a)) = layout(&f.ty, structs) else { return };
@@ -106,12 +132,12 @@ fn leaves(t: &Ty, at: usize, name: &str, structs: &[StructDef], out: &mut Vec<Le
         }
         t => {
             let (lo, hi) = bounds(t);
-            out.push(Leaf { at, ty: t.clone(), lo, hi, name: name.into(), to: None })
+            out.push(Leaf { at, ty: t.clone(), lo, hi, name: name.into(), to: None, points: None })
         }
     }
 }
 
-fn parse_len(s: &str, names: &[&str], done: &[Param]) -> Option<Len> {
+pub fn parse_len(s: &str, names: &[&str], done: &[Param]) -> Option<Len> {
     let size = |x: &str| match x.split_once('.') {
         None => names.iter().position(|n| *n == x).map(Size::Param),
         Some((p, f)) => {
@@ -179,7 +205,7 @@ pub fn params(
                         return Err(format!("`{name}` is marked as text but is not made of characters"));
                     }
                     let kind = Kind::Text { signed: e.int().unwrap().signed, null };
-                    out.push(Param { name: name.clone(), inner: false, kind });
+                    out.push(Param { name: name.clone(), inner: false, global: None, kind });
                     continue;
                 } else if single {
                     Len(vec![(1, vec![])])
@@ -210,7 +236,7 @@ pub fn params(
             }
             _ => return Err(format!("`{name}` has a type the tester cannot make")),
         };
-        out.push(Param { name: name.clone(), inner: false, kind });
+        out.push(Param { name: name.clone(), inner: false, global: None, kind });
     }
     // `b.data[b.len]`, `b.name:str`: memory behind a pointer field.
     for i in 0..params.len() {
@@ -237,7 +263,7 @@ pub fn params(
             if let Kind::Buf { leaves, .. } = &mut out[i].kind {
                 leaves[k].to = Some(at);
             }
-            out.push(Param { name, inner: true, kind });
+            out.push(Param { name, inner: true, global: None, kind });
         }
     }
     if out.len() > 16 {
@@ -246,10 +272,80 @@ pub fn params(
     Ok(out)
 }
 
+/// Adds the global variables a function uses, as memory that is filled in before each call.
+pub fn globals(ps: &mut Vec<Param>, all: &[(usize, &Var)], words: &str, structs: &[StructDef]) -> Result<(), String> {
+    for (i, g) in all {
+        let Some((size, _)) = layout(&g.ty, structs) else { return Err(format!("`{}` has an unknown size", g.name)) };
+        let mut l = vec![];
+        leaves(&g.ty, 0, "", structs, &mut l);
+        if let (Some(e), true) = (&g.init, l.iter().any(|l| l.ty.is_ptr())) {
+            if crate::plan::root(e) != crate::plan::Root::Null {
+                return Err(format!("the global variable `{}` starts as a pointer to something", g.name));
+            }
+        }
+        let limits = words.split_whitespace().find_map(|w| range(w.strip_prefix(g.name.as_str())?.strip_prefix(':')?));
+        if let (Some((lo, hi)), [one]) = (limits, l.as_mut_slice()) {
+            (one.lo, one.hi) = (lo, hi);
+        }
+        let kind = Kind::Buf { len: Len(vec![(1, vec![])]), size, leaves: l, null: false, linked: false };
+        ps.push(Param { name: g.name.clone(), inner: true, global: Some(*i), kind });
+    }
+    if ps.len() > 16 {
+        return Err("more than 16 pieces of memory".into());
+    }
+    Ok(())
+}
+
+/// Describes everything that can be reached by following pointers. Returns the shapes, and
+/// which of them the function's result points to.
+pub fn shapes(ps: &mut [Param], ret: &Ty, structs: &[StructDef]) -> Result<(Vec<Shape>, Option<usize>), String> {
+    fn of(t: &Ty, structs: &[StructDef], known: &mut Vec<Ty>, out: &mut Vec<Shape>) -> Option<usize> {
+        let to = t.pointee()?;
+        if let Some(i) = known.iter().position(|k| k == to) {
+            return Some(i);
+        }
+        let (size, _) = layout(to, structs)?;
+        let mut l = vec![];
+        leaves(to, 0, "", structs, &mut l);
+        let i = out.len();
+        known.push(to.clone());
+        out.push(Shape { size, leaves: vec![] });
+        for x in l.iter_mut().filter(|x| x.ty.is_ptr()) {
+            x.points = of(&x.ty, structs, known, out);
+        }
+        out[i].leaves = l;
+        Some(i)
+    }
+    let (mut known, mut out) = (vec![], vec![]);
+    for p in ps.iter_mut() {
+        if let Kind::Buf { leaves, .. } = &mut p.kind {
+            for l in leaves.iter_mut().filter(|l| l.ty.is_ptr()) {
+                l.points = of(&l.ty, structs, &mut known, &mut out);
+            }
+        }
+    }
+    let ret = of(ret, structs, &mut known, &mut out);
+    let used = ps.iter().filter_map(|p| if let Kind::Buf { leaves, .. } = &p.kind { Some(leaves) } else { None });
+    if used.chain(out.iter().map(|s| &s.leaves)).flatten().any(|l| l.ty == Ty::Void) {
+        return Err("a union that may hold a pointer: only the program knows when".into());
+    }
+    Ok((out, ret))
+}
+
 /// The contract in words, for the report.
 pub fn explain(ps: &[Param]) -> Vec<String> {
     let mut v = vec![];
     for p in ps {
+        if let (Some(_), Kind::Buf { leaves, .. }) = (p.global, &p.kind) {
+            v.push(match leaves.as_slice() {
+                [l] if l.ty.is_ptr() => format!("the global {} starts as NULL", p.name),
+                [l] if (l.lo, l.hi) != bounds(&l.ty) => {
+                    format!("the global {} starts between {} and {}", p.name, l.lo, l.hi)
+                }
+                _ => format!("the global {} may hold anything at the start", p.name),
+            });
+            continue;
+        }
         match &p.kind {
             Kind::Num { ty, lo, hi } if (*lo, *hi) != bounds(ty) => {
                 v.push(format!("{} is between {lo} and {hi}", p.name))

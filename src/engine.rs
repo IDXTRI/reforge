@@ -3,7 +3,7 @@
 //! in the code under test cannot take the tool down.
 
 use crate::cast::{IntTy, Ty};
-use crate::contract::{Kind, Leaf, Param, Size};
+use crate::contract::{Kind, Leaf, Param, Shape, Size};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,8 @@ pub enum New {
     Rust {
         dll: String,
         symbol: String,
+        /// It returns a `Vec`, which the wrapper copies out.
+        vec: bool,
     },
     /// C built the same way as `Old::Builds`.
     C {
@@ -38,15 +40,10 @@ pub enum New {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Ret {
     Number(Ty),
-    /// A pointer into one of the buffers it was given.
-    Inside,
+    /// A pointer, into memory it was given or from malloc.
+    Pointer,
     /// A text that lives as long as the program.
     Text,
-    /// Memory from malloc, compared element by element.
-    Heap {
-        size: usize,
-        leaves: Vec<Leaf>,
-    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +52,9 @@ pub struct Job {
     pub new: New,
     pub params: Vec<Param>,
     pub ret: Ret,
+    pub shapes: Vec<Shape>,
+    /// What a returned pointer leads to.
+    pub ret_shape: Option<usize>,
     /// Numbers that appear in the code: good places to look for trouble.
     pub hints: Vec<i128>,
     /// The same for decimal numbers, as the bits of an `f64`.
@@ -147,26 +147,45 @@ struct Report {
     heap: u32,
     write: u32,
     leaks: u32,
-    kept: u32,
 }
-type Call = unsafe extern "C" fn(*mut c_void, *const u64, i64, i32, i32, i32, *mut u8, u32, *mut Report) -> u64;
+type Look = unsafe extern "C" fn(*mut c_void, u64);
+type Call =
+    unsafe extern "C" fn(*mut c_void, *const u64, i64, i32, i32, i32, Option<Look>, *mut c_void, *mut Report) -> u64;
+type Block = unsafe extern "C" fn(u64, *mut u64, *mut usize) -> i32;
+type Give = unsafe extern "C" fn(*mut u8, usize, usize);
 
 struct Lib {
     call: Call,
     func: *mut c_void,
     lib: *mut c_void,
+    block: Option<Block>,
+    give: Option<Give>,
+    globals: *const *mut u8,
 }
 
 impl Lib {
+    /// `rt`: the library that holds the runtime this code was linked with.
+    fn new(rt: *mut c_void, lib: *mut c_void, func: *mut c_void) -> Result<Lib, String> {
+        unsafe {
+            let globals = symbol(lib, "rf_globals").ok().map(|f| {
+                let f: extern "C" fn() -> *const *mut u8 = std::mem::transmute(f);
+                f()
+            });
+            Ok(Lib {
+                call: std::mem::transmute::<*mut c_void, Call>(symbol(rt, "rf_call")?),
+                func,
+                lib,
+                block: Some(std::mem::transmute::<*mut c_void, Block>(symbol(rt, "rf_block")?)),
+                give: Some(std::mem::transmute::<*mut c_void, Give>(symbol(rt, "rf_give")?)),
+                globals: globals.unwrap_or(std::ptr::null()),
+            })
+        }
+    }
     fn c(path: &str, index: usize) -> Result<Lib, String> {
         let lib = load(path, 0)?;
         unsafe {
             let table: extern "C" fn() -> *const *mut c_void = std::mem::transmute(symbol(lib, "rf_table")?);
-            Ok(Lib {
-                call: std::mem::transmute::<*mut c_void, Call>(symbol(lib, "rf_call")?),
-                func: *table().add(index),
-                lib,
-            })
+            Lib::new(lib, lib, *table().add(index))
         }
     }
     fn branches(&self) -> (u32, u32) {
@@ -216,15 +235,21 @@ impl Arena {
 /// What a call did: its result and everything it wrote.
 #[derive(Clone, Debug, PartialEq)]
 struct Seen {
-    /// One number, the characters of a text, or the contents of returned memory.
+    /// One number, or the characters of a text.
     ret: Option<Vec<i128>>,
     bufs: Vec<Vec<i128>>,
+    /// Memory the function made and that can be reached from the above: its size, then its contents.
+    made: Vec<Vec<i128>>,
 }
 
-/// A returned value that the old code never set: anything goes.
+/// Something in new memory that the old code never set: anything goes.
 const UNSET: i128 = i128::MIN;
 /// A pointer to something the tester did not make.
 const LOST: i128 = i128::MAX;
+/// A pointer to memory that was freed.
+const FREED: i128 = i128::MAX - 1;
+/// Where the numbers of new blocks start, after those of the buffers.
+const MADE: usize = 100;
 /// How much returned memory is kept for comparing.
 const KEEP: usize = 1 << 16;
 
@@ -232,14 +257,17 @@ impl Seen {
     fn is(&self, new: &Seen) -> bool {
         let same =
             |a: &Vec<i128>, b: &Vec<i128>| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || *a == UNSET);
-        self.bufs == new.bufs
-            && match (&self.ret, &new.ret) {
-                (Some(a), Some(b)) => same(a, b),
-                (a, b) => a == b,
-            }
+        self.ret == new.ret
+            && self.bufs == new.bufs
+            && self.made.len() == new.made.len()
+            && self.made.iter().zip(&new.made).all(|(a, b)| same(a, b))
+    }
+    /// The same contents, apart from what the old code never set.
+    fn is_part(&self, a: &[i128], b: &[i128]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || *a == UNSET || *b == UNSET)
     }
     fn lost(&self) -> bool {
-        self.bufs.iter().chain(&self.ret).any(|b| b.contains(&LOST))
+        self.bufs.iter().chain(&self.ret).chain(&self.made).any(|b| b.contains(&LOST))
     }
 }
 
@@ -249,6 +277,127 @@ enum Ran {
     Slow,
 }
 
+/// Reads the results while the memory still exists.
+struct Looker<'a> {
+    rig: &'a Rig,
+    lib: &'a Lib,
+    case: &'a Case,
+    ptrs: &'a [*mut u8],
+    /// The Rust wrapper leaves its answer here instead.
+    wrapped: Option<(*const u64, &'a [u8])>,
+    /// Blocks reached so far: start, size, shape.
+    found: Vec<(u64, usize, Option<usize>)>,
+    seen: Option<Seen>,
+    big: bool,
+}
+
+unsafe extern "C" fn look(with: *mut c_void, answer: u64) {
+    let l = &mut *(with as *mut Looker);
+    l.read_all(answer);
+}
+
+impl Looker<'_> {
+    /// A pointer as a number that means the same in every run: 0 for NULL, else which
+    /// piece of memory it leads into and how far.
+    fn code(&mut self, p: u64, shape: Option<usize>) -> i128 {
+        // NULL, and the patterns that fill unset and freed memory.
+        if [0, 0xAAAA_AAAA_AAAA_AAAA, 0xDDDD_DDDD_DDDD_DDDD].contains(&p) {
+            return p as i128;
+        }
+        for (i, a) in self.case.iter().enumerate() {
+            let (Arg::Buf(Some(b)), q) = (a, self.ptrs[i] as u64) else { continue };
+            if q != 0 && (q..=q + b.len() as u64).contains(&p) {
+                return ((i as i128 + 1) << 32) + (p - q) as i128;
+            }
+        }
+        let (mut start, mut size) = (0u64, 0usize);
+        match self.lib.block.map_or(0, |f| unsafe { f(p, &mut start, &mut size) }) {
+            1 => {}
+            2 => return FREED,
+            _ => return LOST,
+        }
+        let k = self.found.iter().position(|f| f.0 == start).unwrap_or_else(|| {
+            self.found.push((start, size, shape));
+            self.found.len() - 1
+        });
+        (((MADE + k) as i128) << 32) + (p - start) as i128
+    }
+
+    fn elements(&mut self, b: &[u8], size: usize, leaves: &[Leaf]) -> Vec<i128> {
+        let mut v = vec![];
+        for e in b.chunks_exact(size) {
+            for l in leaves {
+                let x = get(e, l.at, &l.ty);
+                v.push(if l.ty.is_ptr() { self.code(x as u64, l.points) } else { x });
+            }
+        }
+        v
+    }
+
+    fn read_all(&mut self, answer: u64) {
+        let rig = self.rig;
+        let v = self.wrapped.map_or(answer, |(r, _)| unsafe { *r });
+        let vec = matches!(rig.job.new, New::Rust { vec: true, .. }) && self.wrapped.is_some();
+        let mut copied = None;
+        let ret = match &rig.job.ret {
+            Ret::Number(Ty::Void) => None,
+            Ret::Number(Ty::Int(i)) => Some(vec![i.wrap(v as i128)]),
+            Ret::Number(t @ Ty::Float(32)) => Some(vec![plain((v & 0xffff_ffff) as i128, t)]),
+            Ret::Number(t @ Ty::Float(_)) => Some(vec![plain(v as i128, t)]),
+            Ret::Number(_) => Some(vec![(v & 0xff) as i128]),
+            // One more than the size, so that `None` and an empty `Vec` stay apart.
+            Ret::Pointer if vec && v == 0 => Some(vec![0]),
+            Ret::Pointer if vec => {
+                copied = Some(&self.wrapped.unwrap().1[..(v as usize - 1).min(KEEP)]);
+                self.found.push((0, v as usize - 1, rig.job.ret_shape));
+                Some(vec![(MADE as i128) << 32])
+            }
+            Ret::Pointer => Some(vec![self.code(v, rig.job.ret_shape)]),
+            Ret::Text if v == 0 => Some(vec![]),
+            Ret::Text => {
+                let s = unsafe { std::ffi::CStr::from_ptr(v as *const c_char) };
+                Some(s.to_bytes_with_nul().iter().map(|b| *b as i128).collect())
+            }
+        };
+        let mut bufs = vec![];
+        for (i, a) in self.case.iter().enumerate() {
+            let Arg::Buf(Some(b)) = a else { continue };
+            if self.ptrs[i].is_null() {
+                bufs.push(vec![]);
+                continue;
+            }
+            let now = unsafe { std::slice::from_raw_parts(self.ptrs[i], b.len()) };
+            bufs.push(match &rig.job.params[i].kind {
+                Kind::Buf { leaves, size, .. } => self.elements(now, *size, leaves),
+                _ => now.iter().map(|x| *x as i128).collect(),
+            });
+        }
+        // New memory may lead to more new memory.
+        let mut made = vec![];
+        while made.len() < self.found.len() {
+            let (start, size, shape) = self.found[made.len()];
+            if size > KEEP {
+                self.big = true;
+                break;
+            }
+            let b = match copied {
+                Some(b) if made.is_empty() => b,
+                _ => unsafe { std::slice::from_raw_parts(start as *const u8, size) },
+            };
+            let mut v = vec![size as i128];
+            match shape.map(|s| &rig.job.shapes[s]) {
+                Some(s) => {
+                    v.extend(self.elements(b, s.size, &s.leaves));
+                    v.extend(b[size - size % s.size..].iter().map(|b| *b as i128));
+                }
+                None => v.push(LOST),
+            }
+            made.push(v);
+        }
+        self.seen = Some(Seen { ret, bufs, made });
+    }
+}
+
 struct Rig {
     job: Job,
     checked: Lib,
@@ -256,6 +405,8 @@ struct Rig {
     fast: Option<Lib>,
     new: Option<Lib>,
     arenas: Vec<Arena>,
+    /// What each global variable holds before the program runs.
+    starts: Vec<Option<Vec<u8>>>,
 }
 
 fn trap_name(n: u32) -> &'static str {
@@ -263,6 +414,7 @@ fn trap_name(n: u32) -> &'static str {
         0 => "a sum that does not fit (signed overflow)",
         3 => "a division by zero, or one that does not fit",
         5 => "a decimal number that does not fit the whole number it is turned into",
+        8 => "a bit trick on the number 0",
         10 => "a value that is not valid for its type",
         11 => "the end of the function without a `return`",
         12 => "a product that does not fit (signed overflow)",
@@ -325,10 +477,24 @@ fn simpler(v: i128, t: &Ty) -> Vec<i128> {
     match t {
         Ty::Float(_) => {
             let d = decimal(v, t);
-            [0.0, 1.0, -1.0, 0.5, d.trunc(), d / 16.0, d / 2.0, d - d.signum(), (d * 10.0).trunc() / 10.0, -d]
-                .iter()
-                .map(|d| bits_of(*d, t))
-                .collect()
+            [
+                0.0,
+                1.0,
+                -1.0,
+                0.5,
+                2147483648.0,
+                -2147483649.0,
+                4294967296.0,
+                d.trunc(),
+                d / 16.0,
+                d / 2.0,
+                d - d.signum(),
+                (d * 10.0).trunc() / 10.0,
+                -d,
+            ]
+            .iter()
+            .map(|d| bits_of(*d, t))
+            .collect()
         }
         Ty::Ptr(_) => vec![0],
         _ => {
@@ -398,7 +564,14 @@ impl Rig {
                 Arg::Buf(None) => {}
                 Arg::Buf(Some(b)) if b.is_empty() && self.linked(i) => {}
                 Arg::Buf(Some(b)) => {
-                    ptrs[i] = self.arenas[i].put(b, start);
+                    ptrs[i] = match self.job.params[i].global {
+                        None => self.arenas[i].put(b, start),
+                        Some(g) => unsafe {
+                            let p = *lib.globals.add(g);
+                            std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+                            p
+                        },
+                    };
                     args[i] = ptrs[i] as u64;
                     lens[i] = match &self.job.params[i].kind {
                         Kind::Buf { size, .. } => b.len() / size,
@@ -419,40 +592,49 @@ impl Rig {
                 }
             }
         }
-        let mut r = Report::default();
-        let mut keep: Vec<u8> = vec![];
-        let answer = match &self.job.ret {
-            Ret::Number(Ty::Float(_)) => 1,
-            Ret::Heap { .. } => {
-                keep.resize(KEEP, 0);
-                2
+        if let Some(give) = lib.give {
+            unsafe { give(std::ptr::null_mut(), 0, 0) };
+            for i in (0..c.len()).filter(|i| self.linked(*i)) {
+                unsafe { give(ptrs[i], self.size(i), lens[i]) };
             }
-            _ => 0,
-        };
-        let room = keep.len() as u32;
+        }
+        let mut r = Report::default();
         let mut msg = [0u8; 400];
         let mut ret = 0u64;
         let fill = if start { 0x00 } else { 0xAA };
         let wrapped = new && matches!(self.job.new, New::Rust { .. });
-        let v = unsafe {
+        let mut keep = vec![0u8; if wrapped && matches!(self.job.ret, Ret::Pointer) { KEEP } else { 0 }];
+        let (answer, kept) = (&mut ret as *mut u64, (keep.as_mut_ptr(), keep.len()));
+        let mut l = Looker {
+            rig: self,
+            lib,
+            case: c,
+            ptrs: &ptrs,
+            wrapped: wrapped.then_some((answer as *const u64, keep.as_slice())),
+            found: vec![],
+            seen: None,
+            big: false,
+        };
+        let with = &mut l as *mut Looker as *mut c_void;
+        unsafe {
             if wrapped {
                 let mut a = [0u64; 12];
                 a[0] = args.as_ptr() as u64;
                 a[1] = lens.as_ptr() as u64;
-                a[2] = &mut ret as *mut u64 as u64;
+                a[2] = answer as u64;
                 a[3] = msg.as_mut_ptr() as u64;
                 a[4] = msg.len() as u64;
-                a[5] = keep.as_mut_ptr() as u64;
-                a[6] = room as u64;
-                let none = std::ptr::null_mut();
-                let said = (lib.call)(lib.func, a.as_ptr(), i64::MAX, 0, 0, 0, none, 0, &mut r);
-                if r.code == 0 && said > 0 {
-                    return Ran::Trap(String::from_utf8_lossy(&msg[..said as usize]).into_owned());
+                a[5] = kept.0 as u64;
+                a[6] = kept.1 as u64;
+                (lib.call)(lib.func, a.as_ptr(), i64::MAX, 0, 0, 0, Some(look), with, &mut r);
+                if r.code == 0 && msg[0] != 0 {
+                    let n = msg.iter().position(|b| *b == 0).unwrap_or(msg.len());
+                    return Ran::Trap(String::from_utf8_lossy(&msg[..n]).into_owned());
                 }
-                ret
             } else {
-                let (start, keep) = (start as i32, keep.as_mut_ptr());
-                (lib.call)(lib.func, args.as_ptr(), 3_000_000, start, fill, answer, keep, room, &mut r)
+                let decimal = matches!(self.job.ret, Ret::Number(Ty::Float(_))) as i32;
+                let args = args.as_ptr();
+                (lib.call)(lib.func, args, 3_000_000, start as i32, fill, decimal, Some(look), with, &mut r);
             }
         };
         if r.code != 0 {
@@ -460,6 +642,7 @@ impl Rig {
                 0xE0000002 | 0xE0000004 => Ran::Slow,
                 0xE0000001 => Ran::Trap("memory that is freed twice".into()),
                 0xE0000003 => Ran::Trap("freeing something that did not come from malloc".into()),
+                0xE0000005 => Ran::Trap("an `assert` that does not hold".into()),
                 0xC00000FD => Ran::Trap("a call chain so deep that the stack runs out".into()),
                 0xC0000094 | 0xC0000095 => Ran::Trap(trap_name(3).into()),
                 0xC000001D => Ran::Trap(trap_name(r.trap).into()),
@@ -467,46 +650,12 @@ impl Rig {
                 c => Ran::Trap(format!("a crash (code {c:08x})")),
             };
         }
-        let kept = if wrapped { v } else { r.kept as u64 };
-        let out = match &self.job.ret {
-            Ret::Number(Ty::Void) => None,
-            Ret::Number(Ty::Int(i)) => Some(vec![i.wrap(v as i128)]),
-            Ret::Number(t @ Ty::Float(32)) => Some(vec![plain((v & 0xffff_ffff) as i128, t)]),
-            Ret::Number(t @ Ty::Float(_)) => Some(vec![plain(v as i128, t)]),
-            Ret::Number(_) => Some(vec![(v & 0xff) as i128]),
-            Ret::Inside => Some(vec![self.code(v, c, &ptrs)]),
-            Ret::Text if v == 0 => Some(vec![]),
-            Ret::Text => {
-                let s = unsafe { std::ffi::CStr::from_ptr(v as *const c_char) };
-                Some(s.to_bytes_with_nul().iter().map(|b| *b as i128).collect())
-            }
-            // One more than the size, so that NULL and empty memory stay apart.
-            Ret::Heap { .. } if kept == 0 => Some(vec![if wrapped || v == 0 { 0 } else { LOST }]),
-            Ret::Heap { size, leaves } => {
-                let b = &keep[..kept as usize - 1];
-                let mut out = vec![kept as i128];
-                out.extend(b.chunks_exact(*size).flat_map(|e| leaves.iter().map(|l| get(e, l.at, &l.ty))));
-                Some(out)
-            }
-        };
-        let mut bufs = vec![];
-        for (i, a) in c.iter().enumerate() {
-            let Arg::Buf(Some(b)) = a else { continue };
-            let now = unsafe { std::slice::from_raw_parts(ptrs[i], b.len()) };
-            let mut now = now.to_vec();
-            if let Kind::Buf { leaves, size, .. } = &self.job.params[i].kind {
-                for l in leaves.iter().filter(|l| l.ty.is_ptr()) {
-                    for at in (0..b.len()).step_by(*size).map(|e| e + l.at) {
-                        let p = u64::from_le_bytes(now[at..at + 8].try_into().unwrap());
-                        now[at..at + 8].copy_from_slice(&(self.code(p, c, &ptrs) as u64).to_le_bytes());
-                    }
-                }
-                bufs.push(self.fields(&now, *size, leaves));
-            } else {
-                bufs.push(self.values(i, &now));
-            }
+        if l.big {
+            return Ran::Slow;
         }
-        Ran::Fine(Seen { ret: out, bufs }, r.leaks)
+        // Memory that can still be reached is not lost.
+        let reached = l.found.iter().filter(|f| f.0 != 0).count() as u32;
+        Ran::Fine(l.seen.unwrap_or_else(|| unreachable!("nobody looked")), r.leaks.saturating_sub(reached))
     }
 
     fn linked(&self, i: usize) -> bool {
@@ -520,33 +669,11 @@ impl Rig {
         }
     }
 
-    /// A pointer as a number that means the same in every run: 0 for NULL, else the buffer
-    /// it leads into and how far.
-    fn code(&self, p: u64, c: &Case, ptrs: &[*mut u8]) -> i128 {
-        if p == 0 {
-            return 0;
-        }
-        for (i, a) in c.iter().enumerate() {
-            let (Arg::Buf(Some(b)), q) = (a, ptrs[i] as u64) else { continue };
-            if q != 0 && (q..=q + b.len() as u64).contains(&p) {
-                return ((i as i128 + 1) << 32) + (p - q) as i128;
-            }
-        }
-        LOST
-    }
-
-    fn fields(&self, b: &[u8], size: usize, leaves: &[Leaf]) -> Vec<i128> {
-        let one = |e: &[u8], l: &Leaf| match get(e, l.at, &l.ty) {
-            v if l.ty.is_ptr() && v == LOST as u64 as i128 => LOST,
-            v => v,
-        };
-        b.chunks_exact(size).flat_map(|e| leaves.iter().map(|l| one(e, l)).collect::<Vec<_>>()).collect()
-    }
-
     fn values(&self, i: usize, b: &[u8]) -> Vec<i128> {
         match &self.job.params[i].kind {
             Kind::Buf { size, leaves, .. } => {
-                let mut v = self.fields(b, *size, leaves);
+                let mut v: Vec<i128> =
+                    b.chunks_exact(*size).flat_map(|e| leaves.iter().map(|l| get(e, l.at, &l.ty))).collect();
                 for (k, v) in v.iter_mut().enumerate() {
                     if let (Some(j), true) = (leaves[k % leaves.len()].to, *v > 0) {
                         *v = ((j as i128 + 1) << 32) + (*v - 1) * self.size(j) as i128;
@@ -589,24 +716,21 @@ impl Rig {
         };
         let mut a = a.clone();
         match again {
-            // Returned memory may have parts that nobody set. They must not be compared.
-            Ran::Fine(b, _) if matches!(self.job.ret, Ret::Heap { .. }) && b.bufs == a.bufs => {
-                let Ret::Heap { leaves, .. } = &self.job.ret else { unreachable!() };
-                let (Some(x), Some(y)) = (&mut a.ret, &b.ret) else { unreachable!() };
-                if x.len() != y.len() || x[0] != y[0] {
-                    return Ran::Trap("using a variable or memory that was never set".into());
-                }
-                for (k, (x, y)) in x.iter_mut().zip(y).enumerate().skip(1).filter(|(_, (x, y))| x != y) {
-                    let mut raw = [0xAAu8; 8];
-                    let t = &leaves[(k - 1) % leaves.len()].ty;
-                    if *y != 0 || *x != get(&raw, 0, t) {
+            // New memory may have parts that nobody set. They must not be compared.
+            Ran::Fine(b, _) if (&b.ret, &b.bufs, b.made.len()) == (&a.ret, &a.bufs, a.made.len()) => {
+                for (x, y) in a.made.iter_mut().zip(&b.made).filter(|(x, y)| x != y) {
+                    let fresh = |x: i128, y: i128| {
+                        let raw = [0xAAu8; 8];
+                        let sizes = [8, 16, 32, 64].map(|n| get(&raw, 0, &Ty::Int(IntTy::new(n, true))));
+                        let plain = [8, 16, 32, 64].map(|n| get(&raw, 0, &Ty::Int(IntTy::new(n, false))));
+                        y == 0 && (sizes.contains(&x) || plain.contains(&x))
+                    };
+                    if x.len() != y.len() || x.iter().zip(y).any(|(x, y)| x != y && !fresh(*x, *y)) {
                         return Ran::Trap("using a variable or memory that was never set".into());
                     }
-                    raw.fill(0);
-                    *x = UNSET;
+                    x.iter_mut().zip(y).filter(|(x, y)| x != y).for_each(|(x, _)| *x = UNSET);
                 }
             }
-            Ran::Fine(b, _) if b == a => {}
             Ran::Fine(..) => return Ran::Trap("using a variable or memory that was never set".into()),
             other => return other,
         }
@@ -625,10 +749,18 @@ impl Rig {
         match t {
             _ if v == UNSET => "(never set)".into(),
             _ if v == LOST => "(elsewhere)".into(),
+            _ if v == FREED => "(freed memory)".into(),
             Ty::Ptr(_) if v == 0 => "NULL".into(),
             Ty::Ptr(_) => {
-                let i = (v >> 32) as usize - 1;
+                let i = ((v >> 32) as usize).max(1) - 1;
                 let at = v & 0xffff_ffff;
+                if i + 1 >= MADE {
+                    return format!(
+                        "&new{}{}",
+                        i + 2 - MADE,
+                        if at > 0 { format!(" + {at} bytes") } else { "".into() }
+                    );
+                }
                 format!("&{}[{}]", self.job.params[i].name, at / self.size(i) as i128)
             }
             Ty::Float(32) => format!("{:?}", decimal(v, t) as f32),
@@ -648,12 +780,9 @@ impl Rig {
     fn answer(&self, v: &[i128]) -> String {
         match &self.job.ret {
             Ret::Number(t) => self.num(v[0], t, false),
-            Ret::Inside => self.num(v[0], &Ty::Ptr(Box::new(Ty::Void)), false),
+            Ret::Pointer => self.num(v[0], &Ty::Ptr(Box::new(Ty::Void)), false),
             Ret::Text if v.is_empty() => "NULL".into(),
             Ret::Text => Self::quoted(v),
-            Ret::Heap { .. } if v[0] == LOST => "a pointer to something else".into(),
-            Ret::Heap { .. } if v[0] == 0 => "NULL".into(),
-            Ret::Heap { leaves, .. } => self.elements(&v[1..], leaves),
         }
     }
 
@@ -715,7 +844,7 @@ impl Rig {
     fn say(&self, c: &Case, s: &Seen, other: Option<&Seen>) -> String {
         let mut out = vec![];
         if let Some(r) = &s.ret {
-            if other.is_none_or(|o| o.ret != s.ret || o.bufs == s.bufs) {
+            if other.is_none_or(|o| o.ret != s.ret || (o.bufs == s.bufs && o.made == s.made)) {
                 out.push(format!("returns {}", self.answer(r)));
             }
         }
@@ -723,6 +852,18 @@ impl Rig {
         for (k, (i, _)) in bufs.enumerate() {
             if other.is_none_or(|o| o.bufs[k] != s.bufs[k]) {
                 out.push(format!("{} = {}", self.job.params[i].name, self.words(&s.bufs[k], i)));
+            }
+        }
+        for (k, m) in s.made.iter().enumerate() {
+            let same = |o: &Seen| o.made.get(k).is_some_and(|n| s.is_part(m, n));
+            if other.is_none_or(|o| !same(o)) {
+                // Only the first block's shape is certain here, so others are shown by their numbers.
+                let shape = self.job.ret_shape.filter(|_| k == 0 && matches!(self.job.ret, Ret::Pointer));
+                let text = match shape.map(|s| &self.job.shapes[s]) {
+                    Some(shape) => self.elements(&m[1..], &shape.leaves),
+                    None => format!("{} bytes {:?}", m[0], &m[1..m.len().min(12)]),
+                };
+                out.push(format!("new{} = {text}", k + 1));
             }
         }
         out.join(", ")
@@ -953,6 +1094,10 @@ impl Rig {
             self.fit(&mut c);
             let Kind::Buf { size, leaves, .. } = &ps[i].kind else { continue };
             let Arg::Buf(Some(b)) = &mut c[i] else { continue };
+            if let (Some(start), true) = (&self.starts[i], r.chance(50)) {
+                b.copy_from_slice(start);
+                continue;
+            }
             let style = r.below(6);
             let same = r.next() as i128;
             for (k, e) in b.chunks_exact_mut(*size).enumerate() {
@@ -1254,14 +1399,13 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             let rt = load(runtime, 0)?;
             // DONT_RESOLVE_DLL_REFERENCES: map and relocate the exe without starting it.
             let exe = load(path, 1)?;
-            let call: Call = unsafe { std::mem::transmute(symbol(rt, "rf_call")?) };
-            (Lib { call, func: unsafe { exe.byte_add(*rva as usize) }, lib: rt }, None, None)
+            (Lib::new(rt, rt, unsafe { exe.byte_add(*rva as usize) })?, None, None)
         }
     };
     let new = match &job.new {
-        New::Rust { dll, symbol: s } => {
+        New::Rust { dll, symbol: s, .. } => {
             let lib = load(dll, 0)?;
-            Some(Lib { call: checked.call, func: symbol(lib, s)?, lib })
+            Some(Lib::new(lib, lib, symbol(lib, s)?)?)
         }
         New::C { checked, index, .. } => Some(Lib::c(checked, *index)?),
         New::None => None,
@@ -1274,7 +1418,17 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
     let mut job = job;
     job.hints.extend(job.decimals.iter().map(|d| *d as i128 + (1 << 64)));
     let arenas = job.params.iter().map(|_| Arena::new()).collect();
-    let rig = Rig { job, checked, plain, fast, new, arenas };
+    let starts = job
+        .params
+        .iter()
+        .map(|p| {
+            let (g, Kind::Buf { size, leaves, .. }) = (p.global?, &p.kind) else { return None };
+            let mut b = unsafe { std::slice::from_raw_parts(*checked.globals.add(g), *size) }.to_vec();
+            leaves.iter().filter(|l| l.ty.is_ptr()).for_each(|l| set(&mut b, l.at, &l.ty, 0));
+            Some(b)
+        })
+        .collect();
+    let rig = Rig { job, checked, plain, fast, new, arenas, starts };
     let started = Instant::now();
 
     // The watchdog: if one call of the new version takes too long, report that and leave.
@@ -1288,11 +1442,19 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
         let Some((case, mut o, turn)) = NOW.lock().unwrap().take() else { continue };
         let shown = Rig {
             job: words.clone(),
-            checked: Lib { call: dummy, func: std::ptr::null_mut(), lib: std::ptr::null_mut() },
+            checked: Lib {
+                call: dummy,
+                func: std::ptr::null_mut(),
+                lib: std::ptr::null_mut(),
+                block: None,
+                give: None,
+                globals: std::ptr::null(),
+            },
             plain: None,
             fast: None,
             new: None,
             arenas: vec![],
+            starts: vec![],
         };
         let input = shown.show(&case);
         if turn == Turn::Old {
@@ -1385,7 +1547,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     }
                 }
                 let Some(got) = new_run(&c, &o, true) else { continue };
-                if matches!(&got, Ran::Fine(g, _) if want.is(g)) {
+                if matches!(&got, Ran::Fine(g, l) if want.is(g) && *l <= leaks) {
                     o.agreed += 1;
                     continue;
                 }
@@ -1393,8 +1555,8 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     c
                 } else {
                     rig.shrink(c, &|c| match rig.old(c) {
-                        Ran::Fine(want, _) => match new_run(c, &o, true) {
-                            Some(Ran::Fine(g, _)) => !want.is(&g),
+                        Ran::Fine(want, leaks) => match new_run(c, &o, true) {
+                            Some(Ran::Fine(g, l)) => !want.is(&g) || l > leaks,
                             _ => true,
                         },
                         _ => false,
@@ -1404,6 +1566,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
                     return Err("an input stopped being repeatable".into());
                 };
                 let (old, new) = match new_run(&small, &o, true) {
+                    Some(Ran::Fine(g, _)) if want.is(&g) => ("frees its memory".into(), "loses memory".into()),
                     Some(Ran::Fine(g, _)) => (rig.say(&small, &want, Some(&g)), rig.say(&small, &g, Some(&want))),
                     Some(Ran::Trap(m)) => (rig.say(&small, &want, None), format!("stops: {m}")),
                     _ => (rig.say(&small, &want, None), "never finishes".into()),
@@ -1420,7 +1583,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
 }
 
 #[rustfmt::skip]
-unsafe extern "C" fn dummy(_: *mut c_void, _: *const u64, _: i64, _: i32, _: i32, _: i32, _: *mut u8, _: u32, _: *mut Report) -> u64 {
+unsafe extern "C" fn dummy(_: *mut c_void, _: *const u64, _: i64, _: i32, _: i32, _: i32, _: Option<Look>, _: *mut c_void, _: *mut Report) -> u64 {
     0
 }
 

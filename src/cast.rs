@@ -150,6 +150,8 @@ pub enum CastKind {
     Null,
     PtrBits,
     PtrSame,
+    /// A pointer into a number, or back.
+    PtrNumber,
     ToVoid,
 }
 
@@ -260,6 +262,7 @@ pub struct Field {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<Field>,
+    pub union: bool,
     /// Why this struct cannot be used by the translator, if it cannot.
     pub bad: Option<String>,
 }
@@ -283,6 +286,12 @@ pub struct Refused {
 pub struct Program {
     pub structs: Vec<StructDef>,
     pub consts: Vec<Var>,
+    /// File-level variables that may change.
+    pub globals: Vec<Var>,
+    /// Those of them that live inside a function, where the tester cannot reach them.
+    pub hidden: Vec<DeclId>,
+    /// The text of every file that was read, except the main one.
+    pub headers: String,
     pub functions: Vec<Function>,
     pub refused: Vec<Refused>,
 }
@@ -306,6 +315,9 @@ pub fn layout(t: &Ty, structs: &[StructDef]) -> Option<(usize, usize)> {
                 let (s, a) = layout(&f.ty, structs)?;
                 off = off.div_ceil(a) * a + s;
                 al = al.max(a);
+            }
+            if d.union {
+                off = d.fields.iter().filter_map(|f| layout(&f.ty, structs)).map(|l| l.0).max()?;
             }
             (off.div_ceil(al) * al, al)
         }
@@ -388,4 +400,46 @@ pub fn walk_stmts<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Stmt)) {
         Sk::Switch(_, cases) => cases.iter().flat_map(|c| &c.body).for_each(|s| walk_stmts(s, f)),
         _ => {}
     }
+}
+
+/// Changes every expression inside a statement, the inner ones first.
+pub fn change_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    match &mut s.k {
+        Sk::Expr(e) | Sk::Return(Some(e)) => change_expr(e, f),
+        Sk::Decl(v) => v.iter_mut().filter_map(|v| v.init.as_mut()).for_each(|e| change_expr(e, f)),
+        Sk::Block(b) => b.iter_mut().for_each(|s| change_stmt(s, f)),
+        Sk::If(c, a, b) => {
+            change_expr(c, f);
+            change_stmt(a, f);
+            b.iter_mut().for_each(|b| change_stmt(b, f));
+        }
+        Sk::While(c, b) | Sk::DoWhile(b, c) => {
+            change_expr(c, f);
+            change_stmt(b, f);
+        }
+        Sk::For { init, cond, inc, body } => {
+            init.iter_mut().for_each(|i| change_stmt(i, f));
+            cond.iter_mut().chain(inc.iter_mut()).for_each(|e| change_expr(e, f));
+            change_stmt(body, f);
+        }
+        Sk::Switch(c, cases) => {
+            change_expr(c, f);
+            cases.iter_mut().flat_map(|c| &mut c.body).for_each(|s| change_stmt(s, f));
+        }
+        _ => {}
+    }
+}
+
+fn change_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    match &mut e.k {
+        Ek::Un(_, a) | Ek::IncDec { e: a, .. } | Ek::Cast(_, a) | Ek::Member { base: a, .. } => change_expr(a, f),
+        Ek::Bin(_, a, b) | Ek::Assign(a, b) | Ek::OpAssign { l: a, r: b, .. } | Ek::Index(a, b) => {
+            change_expr(a, f);
+            change_expr(b, f);
+        }
+        Ek::Cond(a, b, c) => [a, b, c].into_iter().for_each(|x| change_expr(x, f)),
+        Ek::Call(_, v) | Ek::Init(v) => v.iter_mut().for_each(|x| change_expr(x, f)),
+        _ => {}
+    }
+    f(e);
 }

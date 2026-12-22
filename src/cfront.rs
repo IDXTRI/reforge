@@ -44,7 +44,11 @@ struct Cx {
     globals: HashMap<u64, String>,
     /// Constants declared inside functions, by id, with a name of their own.
     renamed: HashMap<u64, String>,
+    hidden: Vec<DeclId>,
     consts: Vec<Var>,
+    changing: Vec<Var>,
+    /// Numbers that the source gives a name with `#define`.
+    defines: HashMap<String, usize>,
     structs: Vec<StructDef>,
     inside: String,
     at: u32,
@@ -119,7 +123,10 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
         enum_consts: HashMap::new(),
         globals: HashMap::new(),
         renamed: HashMap::new(),
+        hidden: vec![],
         consts: vec![],
+        changing: vec![],
+        defines: defines(&main_file.text),
         structs: vec![],
         inside: String::new(),
         at: 0,
@@ -130,18 +137,21 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
     for (d, file) in kids(&tree).zip(&files) {
         let main = offset(&d["loc"]).is_some() && !from_header(&d["loc"]);
         let ours = main || (offset(&d["loc"]).is_some() && !is_system(file));
+        let mut more = HashMap::new();
         if ours {
             cx.src = if main {
                 main_file.clone()
             } else {
-                let load = || {
+                let mut load = || {
                     let name = Path::new(file).file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let text = String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned();
+                    more = defines(&text);
                     Rc::new(Source::new(name, text))
                 };
-                sources.entry(file.clone()).or_insert_with(load).clone()
+                sources.entry(file.clone()).or_insert_with(&mut load).clone()
             };
         }
+        cx.defines.extend(more);
         match kind(d) {
             "TypedefDecl" => {
                 let name = text(&d["name"]).to_string();
@@ -173,7 +183,7 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
             }
             "VarDecl" if ours => {
                 if !cx.constant(d) {
-                    cx.globals.insert(id(d), text(&d["name"]).into());
+                    cx.global(d);
                 }
             }
             "FunctionDecl" if ours => {
@@ -204,11 +214,104 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
     }
     prog.structs = cx.structs;
     prog.consts = cx.consts;
+    prog.globals = cx.changing;
+    prog.hidden = cx.hidden;
+    let mut names: Vec<_> = sources.keys().collect();
+    names.sort();
+    prog.headers = names.iter().map(|n| sources[*n].text.as_str()).collect();
+    name_void(&mut prog);
     Ok(prog)
+}
+
+/// `#define NAME 64`
+fn defines(src: &str) -> HashMap<String, usize> {
+    let one = |l: &str| {
+        let mut w = l.trim_start().strip_prefix('#')?.trim_start().strip_prefix("define")?.split_whitespace();
+        let (name, n) = (w.next()?, w.next()?);
+        Some((name.to_string(), n.trim_matches(['(', ')']).parse().ok()?))
+    };
+    src.lines().filter_map(one).collect()
+}
+
+/// A `void *` parameter that is always read as one and the same type is a pointer to that type.
+fn name_void(p: &mut Program) {
+    let void = Ty::Ptr(Box::new(Ty::Void));
+    let cast_of = |e: &Expr| match &e.k {
+        Ek::Cast(CastKind::PtrBits, x) if x.ty == Ty::Ptr(Box::new(Ty::Void)) => match &x.k {
+            Ek::Var(id, _) => Some((*id, e.ty.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut found: Vec<(String, usize, DeclId, Ty)> = vec![];
+    for f in &p.functions {
+        for (i, v) in f.params.iter().enumerate().filter(|(_, v)| v.ty == void) {
+            let (mut uses, mut casts) = (0, vec![]);
+            crate::plan::walk_fn(f, &mut |e| {
+                uses += matches!(&e.k, Ek::Var(id, _) if *id == v.id) as usize;
+                casts.extend(cast_of(e).filter(|c| c.0 == v.id).map(|c| c.1));
+            });
+            let same = casts.len() == uses && !casts.is_empty() && casts.iter().all(|t| *t == casts[0]);
+            if same && casts[0].is_ptr() {
+                found.push((f.name.clone(), i, v.id, casts[0].clone()));
+            }
+        }
+    }
+    // Every caller must pass that type too.
+    let inner = |a: &Expr| match &a.k {
+        Ek::Cast(CastKind::PtrBits, x) => Some(x.ty.clone()),
+        _ => None,
+    };
+    found.retain(|(name, i, _, t)| {
+        let mut ok = true;
+        for f in &p.functions {
+            crate::plan::walk_fn(f, &mut |e| {
+                if let Ek::Call(n, args) = &e.k {
+                    ok &= n != name || args.get(*i).and_then(inner).as_ref() == Some(t);
+                }
+            });
+        }
+        ok
+    });
+    for f in &mut p.functions {
+        for v in &mut f.params {
+            if let Some(x) = found.iter().find(|x| x.2 == v.id) {
+                v.ty = x.3.clone();
+            }
+        }
+        for s in &mut f.body {
+            change_stmt(s, &mut |e| match &mut e.k {
+                Ek::Var(id, _) => {
+                    if let Some(x) = found.iter().find(|x| x.2 == *id) {
+                        e.ty = x.3.clone();
+                    }
+                }
+                Ek::Cast(k @ CastKind::PtrBits, x) if x.ty == e.ty => *k = CastKind::PtrSame,
+                Ek::Call(n, args) => {
+                    for (_, i, ..) in found.iter().filter(|x| x.0 == *n) {
+                        if let Ek::Cast(_, x) = &args[*i].k {
+                            args[*i] = (**x).clone();
+                        }
+                    }
+                }
+                _ => {}
+            });
+        }
+    }
 }
 
 fn kind(v: &Value) -> &str {
     text(&v["kind"])
+}
+/// `(f(...), 0)`
+fn calls(e: &Value, f: &str) -> bool {
+    match kind(e) {
+        "DeclRefExpr" => text(&e["referencedDecl"]["name"]) == f,
+        "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "CallExpr" | "BinaryOperator" => {
+            kids(e).next().is_some_and(|k| calls(k, f))
+        }
+        _ => false,
+    }
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
@@ -249,9 +352,7 @@ impl Cx {
     /// Reads a struct, and those written inside it. Returns its place in the list.
     fn record(&mut self, d: &Value, name: String) -> usize {
         let mut def = StructDef { name, ..Default::default() };
-        if text(&d["tagUsed"]) != "struct" {
-            def.bad = Some("a union".into());
-        }
+        def.union = text(&d["tagUsed"]) != "struct";
         let mut last: Option<(usize, bool)> = None;
         for f in kids(d) {
             match kind(f) {
@@ -291,6 +392,19 @@ impl Cx {
         self.structs.len() - 1
     }
 
+    /// Keeps a variable that may change, if its type is one we know.
+    fn global(&mut self, d: &Value) {
+        let name = text(&d["name"]).to_string();
+        let known = self.changing.iter().any(|v| v.name == name);
+        let var = if known || text(&d["storageClass"]) == "extern" { None } else { self.var(d).ok() };
+        match var {
+            Some(v) if !self.consts.iter().any(|c| c.name.eq_ignore_ascii_case(&v.name)) => self.changing.push(v),
+            _ => {
+                self.globals.insert(id(d), name);
+            }
+        }
+    }
+
     /// Keeps a variable that never changes. False if this one may.
     fn constant(&mut self, d: &Value) -> bool {
         let q = text(&d["type"]["qualType"]);
@@ -303,6 +417,16 @@ impl Cx {
         }
         self.consts.push(v);
         true
+    }
+
+    /// `static int n;` inside a function: a global variable with a private name.
+    fn kept(&mut self, d: &Value) -> R<()> {
+        let mut v = self.var(d)?;
+        v.name = format!("{}_{}", self.inside, v.name);
+        self.renamed.insert(v.id, v.name.clone());
+        self.hidden.push(v.id);
+        self.changing.push(v);
+        Ok(())
     }
 
     fn no<T>(&self, why: impl Into<String>) -> R<T> {
@@ -320,14 +444,24 @@ impl Cx {
 
     fn ty_str(&self, s: &str) -> R<Ty> {
         let mut s = s.trim();
-        if let Some(t) = self.typedefs.get(s).filter(|_| s.contains("(unnamed") || s.contains("(anonymous")) {
+        let plain = s.trim_start_matches("const ");
+        if let Some(t) = self.typedefs.get(plain).filter(|_| s.contains("(unnamed") || s.contains("(anonymous")) {
             return self.ty_str(&t.clone());
         }
         if s.contains("volatile") {
             return self.no("volatile data");
         }
-        if s.contains("(*)(") || s.contains(") (") {
-            return self.no("function pointers");
+        // Something to keep and hand on, but not to call.
+        if s.contains("(*)(") && !s.contains("(*(*)") && !s.contains("[") {
+            return Ok(Ty::Ptr(Box::new(Ty::Void)));
+        }
+        if s.contains(" (")
+            && s.ends_with(')')
+            && !s.contains("(*)")
+            && !s.contains("(unnamed")
+            && !s.contains("(anonymous")
+        {
+            return Ok(Ty::Void);
         }
         let mut dims = vec![];
         while s.ends_with(']') {
@@ -337,6 +471,10 @@ impl Cx {
             };
             dims.push(n);
             s = s[..o].trim_end();
+        }
+        if !dims.is_empty() && s.contains("(unnamed") {
+            let t = self.ty_str(s)?;
+            return Ok(dims.iter().fold(t, |t, n| Ty::Array(Box::new(t), *n)));
         }
         let wrap = |t: Ty| dims.iter().fold(t, |t, n| Ty::Array(Box::new(t), *n));
         if let Some(inner) = s.strip_suffix("(*)") {
@@ -376,8 +514,7 @@ impl Cx {
             ["float"] => Ty::Float(32),
             ["double"] | ["long", "double"] => Ty::Float(64),
             ["enum", ..] => int(32, true),
-            ["union", ..] => return self.no("a union"),
-            ["struct", name] => return self.struct_ty(name).map(wrap),
+            ["struct" | "union", name] => return self.struct_ty(name).map(wrap),
             [name] => match self.typedefs.get(*name) {
                 Some(t) if t != name => self.ty_str(&t.clone())?,
                 _ if self.structs.iter().any(|d| d.name == *name) => self.struct_ty(name)?,
@@ -416,19 +553,24 @@ impl Cx {
         }
         let q = text(&d["type"]["qualType"]);
         let ret = self.ty_str(q.split('(').next().unwrap_or(""))?;
-        if ret.is_ptr() {
-            return self.no("returning a pointer: who owns the memory is not written down in C");
-        }
+        let mut words = crate::contract::comment_above(&self.src.text, line).unwrap_or_default();
         let mut params = vec![];
         for p in kids(d).filter(|k| kind(k) == "ParmVarDecl") {
             let v = self.var(p)?;
             if v.name.is_empty() {
                 return self.no("a parameter without a name");
             }
+            // `int a[16]` tells the reader how long `a` is, even if the compiler forgets it.
+            let (b, e) = self.src.span(p);
+            let size = self.src.text.get(b..e).and_then(|t| t.trim_end().strip_suffix(']')?.split('[').nth(1));
+            let size = size.map(|s| s.trim().trim_start_matches("static").trim());
+            let n = size.and_then(|s| s.parse().ok().or_else(|| self.defines.get(s).copied()));
+            if let (Some(n), true, false) = (n, v.ty.is_ptr(), words.contains(&format!("{}[", v.name))) {
+                words += &format!(" {}[{n}]", v.name);
+            }
             params.push(v);
         }
         let body = self.block(body)?;
-        let words = crate::contract::comment_above(&self.src.text, line).unwrap_or_default();
         Ok(Function { name, ret, params, body, line, file: self.src.name.clone(), text: text_, words })
     }
 
@@ -457,7 +599,22 @@ impl Cx {
             "ReturnStmt" => Sk::Return(ks.first().map(|e| self.expr(e)).transpose()?),
             "DeclStmt" => {
                 let mut v = vec![];
+                let mut nameless = None;
                 for d in ks {
+                    if kind(d) == "RecordDecl" && d["completeDefinition"].as_bool() == Some(true) {
+                        let name = text(&d["name"]).to_string();
+                        let ix = self.record(d, name.clone());
+                        nameless = name.is_empty().then_some(ix);
+                        continue;
+                    }
+                    if let (Some(ix), "VarDecl") = (nameless.take(), kind(d)) {
+                        // `struct { ... } x;`: name it after the function and the variable.
+                        let new = format!("{}_{}", self.inside, text(&d["name"]));
+                        self.structs[ix].name = new.clone();
+                        let q = text(&d["type"]["qualType"]).split('[').next().unwrap();
+                        let q = q.trim_start_matches("const ").trim_end_matches(['*', ' ']);
+                        self.typedefs.insert(q.into(), format!("struct {new}"));
+                    }
                     if kind(d) != "VarDecl" {
                         return self.no("a type declared inside a function");
                     }
@@ -465,7 +622,11 @@ impl Cx {
                     if sc == "static" && self.constant(d) {
                         continue;
                     }
-                    if sc == "static" || sc == "extern" {
+                    if sc == "static" {
+                        self.kept(d)?;
+                        continue;
+                    }
+                    if sc == "extern" {
                         return self.no(format!("a `{sc}` variable inside a function"));
                     }
                     v.push(self.var(d)?);
@@ -585,9 +746,7 @@ impl Cx {
                     "NullToPointer" => CastKind::Null,
                     "BitCast" => CastKind::PtrBits,
                     "ToVoid" => CastKind::ToVoid,
-                    "IntegralToPointer" | "PointerToIntegral" => {
-                        return self.no("turning a pointer into a number or back")
-                    }
+                    "IntegralToPointer" | "PointerToIntegral" => CastKind::PtrNumber,
                     other => return self.no(format!("the conversion {other}")),
                 };
                 Ek::Cast(ck, b(x))
@@ -605,6 +764,11 @@ impl Cx {
                     "++" | "--" => Ek::IncDec { pre: e["isPostfix"].as_bool() != Some(true), inc: op == "++", e: b(x) },
                     _ => return self.no(format!("the operator `{op}`")),
                 }
+            }
+            "BinaryOperator" if text(&e["opcode"]) == "||" && calls(ks[1], "_wassert") => {
+                // The `assert` macro, spelled out.
+                let c = self.expr(ks[0])?;
+                return Ok(Expr { k: Ek::Call("assert".into(), vec![c]), ty: Ty::Void, line });
             }
             "BinaryOperator" => {
                 let l = self.expr(ks[0])?;

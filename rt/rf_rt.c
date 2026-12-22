@@ -3,12 +3,12 @@
    - replaces malloc/free, so every mistake with heap memory is caught at once
    - counts which branches ran, and stops loops that never end */
 #include <windows.h>
-#include <malloc.h>
+int _resetstkoflw(void); /* the header would have it come from a DLL */
 #include <stdint.h>
 #include <string.h>
 
 #define API __declspec(dllexport)
-enum { DOUBLE_FREE = 0xE0000001, OUT_OF_FUEL, BAD_FREE, TOO_MANY };
+enum { DOUBLE_FREE = 0xE0000001, OUT_OF_FUEL, BAD_FREE, TOO_MANY, ASSERT };
 
 typedef struct {
     uint32_t code;  /* 0 when the call returned normally */
@@ -17,11 +17,12 @@ typedef struct {
     uint32_t heap;  /* 1 past the end, 2 before the start, 3 after free */
     uint32_t write;
     uint32_t leaks;
-    uint32_t kept;  /* size of the memory from malloc that the call returned, plus 1 */
 } Report;
 
 /* How to read the answer. */
-enum { RF_NUMBER, RF_DECIMAL, RF_MALLOC };
+enum { RF_NUMBER, RF_DECIMAL };
+/* Called after the function returned, while its memory still exists. */
+typedef void (*Look)(void *with, uint64_t answer);
 
 /* ---- branches and fuel ---- */
 static uint32_t *guards, *guards_end;
@@ -121,10 +122,51 @@ void *rf_calloc(size_t n, size_t s)
         memset(p, 0, n * s);
     return p;
 }
+static struct { uint8_t *p; size_t size, n; uint8_t gone[256]; } given[4];
+static int givens;
+/* Memory the test made, which the function may treat as if it came from malloc. */
+API void rf_give(uint8_t *p, size_t size, size_t n)
+{
+    if (!p)
+        givens = 0;
+    else if (givens < 4) {
+        memset(&given[givens], 0, sizeof *given);
+        given[givens].p = p;
+        given[givens].size = size;
+        given[givens++].n = n;
+    }
+}
+/* The block that `p` points into: 0 none, 1 in use, 2 freed. */
+API int rf_block(const uint8_t *p, uint8_t **start, size_t *size)
+{
+    for (int i = blocks; i-- > 0;)
+        if (p >= block[i].p && p <= block[i].p + block[i].size) {
+            *start = block[i].p;
+            *size = block[i].size;
+            return block[i].live ? 1 : 2;
+        }
+    return 0;
+}
+void rf_assert(const wchar_t *what, const wchar_t *file, unsigned line)
+{
+    (void)what, (void)file, (void)line;
+    RaiseException(ASSERT, 0, 0, NULL);
+}
+
 void rf_free(void *p)
 {
     if (!p)
         return;
+    /* An element of a list that was passed in may be freed too. Its bytes are spoiled. */
+    for (int i = 0; i < givens; i++) {
+        size_t at = (size_t)((uint8_t *)p - given[i].p);
+        if ((uint8_t *)p < given[i].p || at >= given[i].size * given[i].n || at % given[i].size)
+            continue;
+        if (at / given[i].size < sizeof given[i].gone && given[i].gone[at / given[i].size]++)
+            RaiseException(DOUBLE_FREE, 0, 0, NULL);
+        memset(p, 0xDD, given[i].size);
+        return;
+    }
     for (int i = blocks; i-- > 0;)
         if (block[i].p == p) {
             if (!block[i].live)
@@ -134,6 +176,23 @@ void rf_free(void *p)
             return;
         }
     RaiseException(BAD_FREE, 0, 0, NULL);
+}
+
+void *rf_realloc(void *p, size_t size)
+{
+    uint8_t *start;
+    size_t old;
+    void *q;
+    if (!p)
+        return rf_malloc(size);
+    if (rf_block(p, &start, &old) != 1 || start != p)
+        RaiseException(BAD_FREE, 0, 0, NULL);
+    q = rf_malloc(size);
+    if (q) {
+        memcpy(q, p, old < size ? old : size);
+        rf_free(p);
+    }
+    return q;
 }
 
 /* ---- the call ---- */
@@ -166,7 +225,7 @@ typedef uint64_t (*Any)(double, ...);
 typedef double (*AnyDecimal)(double, ...);
 
 API uint64_t rf_call(void *f, const uint64_t *bits, int64_t max_fuel, int start, int pattern,
-                     int answer, uint8_t *keep, uint32_t room, Report *r)
+                     int answer, Look look, void *with, Report *r)
 {
     uint64_t v = 0;
     double a[12], d;
@@ -187,14 +246,10 @@ API uint64_t rf_call(void *f, const uint64_t *bits, int64_t max_fuel, int start,
         if (r->code == EXCEPTION_STACK_OVERFLOW)
             _resetstkoflw();
     }
+    if (look && !r->code)
+        look(with, v);
     for (int i = 0; i < blocks; i++) {
-        if (answer == RF_MALLOC && !r->code && block[i].live && (uint64_t)block[i].p == v
-            && block[i].size <= room) {
-            memcpy(keep, block[i].p, block[i].size);
-            r->kept = (uint32_t)block[i].size + 1;
-        } else {
-            r->leaks += block[i].live;
-        }
+        r->leaks += block[i].live;
         VirtualFree(block[i].base, 0, MEM_RELEASE);
     }
     blocks = 0;

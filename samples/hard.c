@@ -1,6 +1,6 @@
 /* Code that does not fit the safe tier, or does not fit at all. */
+#include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <stdint.h>
 
 /* Two rows that trade places: each pointer belongs to two buffers.
@@ -53,44 +53,12 @@ void raise_larger(int *a, int *b)
     *p += 1;
 }
 
-struct node {
-    int value;
-    struct node *next;
-};
-
-int list_sum(const struct node *n)
-{
-    int sum = 0;
-    while (n) {
-        sum += n->value;
-        n = n->next;
-    }
-    return sum;
-}
-
-double average(const int *a, int n)
-{
-    double s = 0;
-    int i;
-    for (i = 0; i < n; i++)
-        s += a[i];
-    return s / n;
-}
-
 static int counter;
 
+/* reforge: counter:0..1000000 */
 int next_id(void)
 {
     return ++counter;
-}
-
-int parse_sign(const char *s)
-{
-    if (*s == '-')
-        goto negative;
-    return 1;
-negative:
-    return -1;
 }
 
 int score(int grade)
@@ -106,16 +74,33 @@ int score(int grade)
     return s;
 }
 
+int parse_sign(const char *s)
+{
+    if (*s == '-')
+        goto negative;
+    return 1;
+negative:
+    return -1;
+}
+
 void hello(const char *name)
 {
     printf("hello %s\n", name);
 }
 
-char *copy_of(const char *s, size_t n)
+int apply(int (*f)(int), int x)
 {
-    char *p = malloc(n);
-    size_t i;
-    for (i = 0; i < n; i++)
-        p[i] = s[i];
-    return p;
+    return f(x);
+}
+
+double wave(double x)
+{
+    return sin(x) / x;
+}
+
+/* No test can set a variable that only this function sees. */
+int call_count(void)
+{
+    static int calls;
+    return ++calls;
 }

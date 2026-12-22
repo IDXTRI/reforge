@@ -3,6 +3,7 @@
 //! A pointer that is none of these sends the function to the `unsafe` tier.
 
 use crate::cast::*;
+use crate::contract::{parse_len, Len, Size};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,19 @@ pub enum Ptr {
     Cursor(DeclId),
     /// Memory from `malloc`: becomes a `Vec`.
     Owner { moved: bool },
+    /// A row of a constant table: stays a reference.
+    Row,
+}
+
+/// What a returned pointer really is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetPtr {
+    /// The rest of a buffer that was passed in.
+    Rest(DeclId),
+    /// A text that is written in the program.
+    Text,
+    /// New memory, now owned by the caller.
+    Made,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +53,8 @@ pub struct FnPlan {
     pub addr_taken: HashSet<DeclId>,
     /// How many leading statements hold `if (p == NULL) return ...;` checks.
     pub guards: usize,
+    /// For a function that returns a pointer: what it is, and whether it may be NULL.
+    pub ret: Option<(RetPtr, bool)>,
 }
 
 pub fn strip(e: &Expr) -> &Expr {
@@ -156,7 +172,13 @@ pub fn guard(s: &Stmt) -> Option<(Vec<&Expr>, Option<&Expr>)> {
     let mut plain = true;
     if let Some(e) = ret {
         walk_expr(e, &mut |e| {
-            plain &= matches!(e.k, Ek::Int(_) | Ek::Char(_) | Ek::Un(UnOp::Neg, _) | Ek::Cast(CastKind::Int, _))
+            plain &= matches!(
+                e.k,
+                Ek::Int(_)
+                    | Ek::Char(_)
+                    | Ek::Un(UnOp::Neg, _)
+                    | Ek::Cast(CastKind::Int | CastKind::Null | CastKind::PtrBits, _)
+            )
         });
     }
     let parts = or_list(c);
@@ -189,9 +211,27 @@ pub fn locals(f: &Function) -> Vec<&Var> {
 /// Library calls the translator knows, with the argument (if any) they write to.
 pub fn library(name: &str) -> Option<Option<usize>> {
     Some(match name {
-        "malloc" | "calloc" | "free" | "strlen" | "abs" => None,
+        "malloc" | "calloc" | "realloc" | "free" | "strlen" | "abs" | "assert" | "strcmp" | "memcmp" => None,
         "memset" | "memcpy" | "memmove" => Some(0),
-        _ if exact_math(name).is_some() => None,
+        "_rotl" | "_rotr" | "_lrotl" | "_lrotr" | "_rotl64" | "_rotr64" => None,
+        _ if exact_math(name).is_some() || bit_trick(name).is_some() => None,
+        _ => return None,
+    })
+}
+
+/// Compiler built-ins on whole numbers: the Rust method, the bits it looks at, and whether the
+/// answer is an `int` rather than the same type.
+pub fn bit_trick(name: &str) -> Option<(&'static str, u8, bool)> {
+    Some(match name {
+        "__builtin_clz" | "__builtin_clzl" => ("leading_zeros", 32, true),
+        "__builtin_clzll" => ("leading_zeros", 64, true),
+        "__builtin_ctz" | "__builtin_ctzl" => ("trailing_zeros", 32, true),
+        "__builtin_ctzll" => ("trailing_zeros", 64, true),
+        "__builtin_popcount" | "__builtin_popcountl" => ("count_ones", 32, true),
+        "__builtin_popcountll" => ("count_ones", 64, true),
+        "__builtin_bswap16" | "_byteswap_ushort" => ("swap_bytes", 16, false),
+        "__builtin_bswap32" | "_byteswap_ulong" => ("swap_bytes", 32, false),
+        "__builtin_bswap64" | "_byteswap_uint64" => ("swap_bytes", 64, false),
         _ => return None,
     })
 }
@@ -232,14 +272,20 @@ pub fn is_swap(f: &Function) -> bool {
 }
 
 /// Plans every function, repeating until calls between them agree.
-pub fn plan(p: &Program) -> BTreeMap<String, FnPlan> {
-    let mut plans: BTreeMap<String, FnPlan> = p.functions.iter().map(|f| (f.name.clone(), FnPlan::default())).collect();
+/// `forced`: functions already known to need raw pointers, and why.
+pub fn plan(p: &Program, forced: &BTreeMap<String, Refusal>) -> BTreeMap<String, FnPlan> {
+    let first = |f: &Function| FnPlan { raw: forced.get(&f.name).cloned(), ..Default::default() };
+    let mut plans: BTreeMap<String, FnPlan> = p.functions.iter().map(|f| (f.name.clone(), first(f))).collect();
     loop {
         let mut changed = false;
         for f in &p.functions {
             let new = plan_fn(f, p, &plans);
             let old = &plans[&f.name];
-            if new.raw.is_some() != old.raw.is_some() || new.ptrs != old.ptrs || new.written != old.written {
+            if new.raw.is_some() != old.raw.is_some()
+                || new.ptrs != old.ptrs
+                || new.written != old.written
+                || new.ret != old.ret
+            {
                 changed = true;
                 plans.insert(f.name.clone(), new);
             }
@@ -341,6 +387,9 @@ fn plan_fn(f: &Function, prog: &Program, plans: &BTreeMap<String, FnPlan>) -> Fn
             Root::Var(r) => {
                 out.ptrs.insert(v.id, Ptr::Cursor(r));
             }
+            Root::Place if src.len() == 1 && !moved.contains(&v.id) && row(f, v, prog) => {
+                out.ptrs.insert(v.id, Ptr::Row);
+            }
             Root::Bits => need(first.1, format!("`{}` looks at the same bytes as a different type", v.name)),
             _ => need(first.1, format!("the pointer `{}` has no single buffer to belong to", v.name)),
         }
@@ -431,13 +480,28 @@ fn plan_fn(f: &Function, prog: &Program, plans: &BTreeMap<String, FnPlan>) -> Fn
     }
     out.written = written;
 
+    if f.ret.is_ptr() {
+        out.ret = returned(f, &out);
+        match out.ret {
+            Some((RetPtr::Rest(id), _)) => {
+                if f.params.iter().find(|p| p.id == id).is_some_and(|p| p.ty != f.ret) {
+                    need(f.line, "it returns a buffer as a different type".into());
+                }
+            }
+            Some(_) => {}
+            None => need(f.line, "it returns a pointer that has no single origin".into()),
+        }
+    }
+
     // Calling an `unsafe` helper is fine, but being called from one with pointers is not.
     for g in &prog.functions {
         if plans[&g.name].raw.is_some() && g.name != f.name {
             walk_fn(g, &mut |e| {
                 if let Ek::Call(n, args) = &e.k {
-                    if n == &f.name && args.iter().any(|a| a.ty.is_ptr()) {
-                        need(f.line, format!("it is given raw pointers by `{}`", g.name));
+                    let back = f.ret.is_ptr() && !matches!(out.ret, Some((RetPtr::Text | RetPtr::Rest(_), _)));
+                    let lent = lends(f, &out).is_some() && apart(args, f, &out, g);
+                    if n == &f.name && (back || (args.iter().any(|a| a.ty.is_ptr()) && !lent)) {
+                        need(f.line, format!("it shares raw pointers with `{}`", g.name));
                     }
                 }
             });
@@ -463,6 +527,9 @@ fn plan_fn(f: &Function, prog: &Program, plans: &BTreeMap<String, FnPlan>) -> Fn
         }
     });
     walk_fn(f, &mut |e| {
+        if let Ek::Cast(CastKind::PtrNumber, _) = &e.k {
+            need(e.line, "a pointer is turned into a number, or back".into());
+        }
         if let Ek::Cast(CastKind::PtrBits, a) = &e.k {
             let void = |t: &Ty| t.pointee() == Some(&Ty::Void);
             if !void(&e.ty) && !matches!(root(a), Root::Heap | Root::Null) {
@@ -470,10 +537,20 @@ fn plan_fn(f: &Function, prog: &Program, plans: &BTreeMap<String, FnPlan>) -> Fn
             }
         }
     });
-    walk_fn(f, &mut |e| {
-        if let (Ek::Member { field, .. }, true) = (&e.k, e.ty.is_ptr()) {
-            need(e.line, format!("the pointer `{field}` lives inside a struct"));
+    walk_fn(f, &mut |e| match &e.k {
+        Ek::Member { field, .. } if e.ty.is_ptr() => {
+            need(e.line, format!("the pointer `{field}` lives inside a struct"))
         }
+        Ek::Member { base, .. } => {
+            let t = if base.ty.is_ptr() { base.ty.pointee().unwrap() } else { &base.ty };
+            if matches!(t, Ty::Struct(s) if prog.structs.iter().any(|d| &d.name == s && d.union)) {
+                need(e.line, "a union: only the program knows which part of it is in use".into());
+            }
+        }
+        Ek::Var(id, name) if prog.globals.iter().any(|g| g.id == *id) => {
+            need(e.line, format!("the global variable `{name}` can change at any time"))
+        }
+        _ => {}
     });
     for v in f.params.iter().chain(locals.iter().copied()) {
         if v.ty.pointee().is_some_and(|t| t.is_ptr()) {
@@ -489,6 +566,73 @@ fn plan_fn(f: &Function, prog: &Program, plans: &BTreeMap<String, FnPlan>) -> Fn
     }
     out.raw = raw;
     out
+}
+
+/// Is this pointer set once, to a row of a constant table?
+fn row(f: &Function, v: &Var, prog: &Program) -> bool {
+    let is = |e: &Expr| match &strip(e).k {
+        Ek::Cast(CastKind::Decay, a) => owner(a).is_some_and(|id| prog.consts.iter().any(|c| c.id == id)),
+        _ => false,
+    };
+    let mut ok = v.init.as_ref().is_none_or(is);
+    walk_fn(f, &mut |e| {
+        if let Ek::Assign(l, r) = &e.k {
+            ok &= !matches!(&l.k, Ek::Var(id, _) if *id == v.id) || is(r);
+        }
+    });
+    ok
+}
+
+/// Follows every `return` of a function that returns a pointer.
+fn returned(f: &Function, plan: &FnPlan) -> Option<(RetPtr, bool)> {
+    // `if (!p) return NULL;` after `p = malloc(...)` cannot happen to a `Vec`.
+    fn go<'a>(s: &'a Stmt, plan: &FnPlan, out: &mut Vec<&'a Expr>) {
+        match &s.k {
+            Sk::Return(Some(e)) => out.push(e),
+            Sk::If(c, a, b) => {
+                let made = matches!(null_test(c), Some((Expr { k: Ek::Var(id, _), .. }, true))
+                    if matches!(plan.ptrs.get(id), Some(Ptr::Owner { .. })));
+                if !made {
+                    go(a, plan, out);
+                }
+                b.iter().for_each(|b| go(b, plan, out));
+            }
+            Sk::Block(b) => b.iter().for_each(|s| go(s, plan, out)),
+            Sk::While(_, b) | Sk::DoWhile(b, _) | Sk::For { body: b, .. } => go(b, plan, out),
+            Sk::Switch(_, c) => c.iter().flat_map(|c| &c.body).for_each(|s| go(s, plan, out)),
+            _ => {}
+        }
+    }
+    let mut all = vec![];
+    f.body.iter().for_each(|s| go(s, plan, &mut all));
+    let (mut kind, mut null) = (None, false);
+    let mut at = 0;
+    while at < all.len() {
+        let e = all[at];
+        at += 1;
+        if let Ek::Cond(_, a, b) = &strip(e).k {
+            all.extend([&**a, &**b]);
+            continue;
+        }
+        let k = match root(e) {
+            Root::Null => {
+                null = true;
+                continue;
+            }
+            Root::Str => RetPtr::Text,
+            Root::Var(id) => match plan.ptrs.get(&base(id, plan)) {
+                Some(Ptr::Param { .. }) => RetPtr::Rest(base(id, plan)),
+                Some(Ptr::Owner { moved: false }) if matches!(strip(e).k, Ek::Var(..)) => RetPtr::Made,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if kind.is_some_and(|old| old != k) {
+            return None;
+        }
+        kind = Some(k);
+    }
+    kind.map(|k| (k, null))
 }
 
 /// The buffer a pointer variable finally points into.
@@ -524,4 +668,180 @@ fn calls_write(f: &Function, id: DeclId, plans: &BTreeMap<String, FnPlan>, prog:
         }
     });
     hit
+}
+
+/// How `unsafe` code can hand its memory to a safe function.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lend {
+    One,
+    Many(Len),
+    /// Up to and including the 0 at the end.
+    Text,
+}
+
+/// The way to pass each parameter from `unsafe` code, or nothing if a length is not known for
+/// certain. A guess is not good enough here, because a slice that is too long is a bug.
+pub fn lends(f: &Function, pl: &FnPlan) -> Option<Vec<Option<Lend>>> {
+    let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
+    let words = |n: &str| f.words.split_whitespace().filter_map(|w| w.strip_prefix(n)).collect::<Vec<_>>();
+    f.params
+        .iter()
+        .map(|p| {
+            if !p.ty.is_ptr() {
+                return Some(None);
+            }
+            let Some(Ptr::Param { slice, .. }) = pl.ptrs.get(&p.id) else { return None };
+            if !slice {
+                return Some(Some(Lend::One));
+            }
+            let w = words(&p.name);
+            if let Some(n) = w.iter().find_map(|w| w.strip_prefix('[')?.strip_suffix(']')) {
+                let n = parse_len(n, &names, &[])?;
+                let plain = n.0.iter().flat_map(|t| &t.1).all(|s| matches!(s, Size::Param(_)));
+                return plain.then_some(Some(Lend::Many(n)));
+            }
+            w.contains(&":str").then_some(Some(Lend::Text))
+        })
+        .collect()
+}
+
+/// Do the pointers in this call lead to different memory, wherever the function writes?
+fn apart(args: &[Expr], f: &Function, pl: &FnPlan, caller: &Function) -> bool {
+    // The variable, then the fields: `ctx->buffer` and `ctx->key` are apart, `p` and `q->x` may not be.
+    fn path(e: &Expr) -> Option<(DeclId, Vec<String>)> {
+        match &strip(e).k {
+            Ek::Var(id, _) => Some((*id, vec![])),
+            Ek::Cast(CastKind::Decay | CastKind::PtrBits, a) => path(a),
+            Ek::Bin(BinOp::Add | BinOp::Sub, a, b) => path(if a.ty.is_ptr() { a } else { b }),
+            Ek::Un(UnOp::Addr | UnOp::Deref, x) | Ek::Index(x, _) if !x.ty.is_ptr() || is_name(x) => path(x),
+            Ek::Member { base, field, .. } if !base.ty.is_ptr() || is_name(base) => {
+                let mut p = path(base)?;
+                p.1.push(field.clone());
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+    fn is_name(e: &Expr) -> bool {
+        matches!(strip(e).k, Ek::Var(..) | Ek::Cast(CastKind::Decay, _))
+    }
+    // A parameter, or a variable that is not a pointer itself.
+    let own = |id: DeclId| {
+        caller.params.iter().any(|p| p.id == id) || locals(caller).iter().any(|v| v.id == id && !v.ty.is_ptr())
+    };
+    let all: Vec<_> = args.iter().zip(&f.params).filter(|(a, _)| a.ty.is_ptr() && root(a) != Root::Null).collect();
+    all.iter().enumerate().all(|(i, (a, p))| {
+        all[..i].iter().all(|(b, q)| {
+            if !pl.written.contains(&p.id) && !pl.written.contains(&q.id)
+                || root(a) == Root::Str
+                || root(b) == Root::Str
+            {
+                return true;
+            }
+            let (Some(x), Some(y)) = (path(a), path(b)) else { return false };
+            if x.0 != y.0 {
+                return own(x.0) && own(y.0);
+            }
+            x.1.iter().zip(&y.1).any(|(f, g)| f != g)
+        })
+    })
+}
+
+/// Finds lengths that the code itself shows: every use is at a fixed place, as in `p[0]` to `p[3]`.
+pub fn measure(p: &mut Program) {
+    fn konst(e: &Expr) -> Option<i128> {
+        match &e.k {
+            Ek::Int(n) => Some(*n as i128),
+            Ek::Cast(_, x) => konst(x),
+            Ek::Bin(op, a, b) => {
+                let (a, b) = (konst(a)?, konst(b)?);
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+        .filter(|n| (0..=1 << 16).contains(n))
+    }
+    // The elements a pointer expression skips, if it is this variable plus something fixed.
+    fn from(e: &Expr, ids: &HashSet<DeclId>) -> Option<i128> {
+        match &strip(e).k {
+            Ek::Var(id, _) if ids.contains(id) => Some(0),
+            Ek::Cast(CastKind::PtrBits, x) => from(x, ids).filter(|n| *n == 0 || e.ty.pointee() == Some(&Ty::Void)),
+            Ek::Un(UnOp::Addr, x) => match &x.k {
+                Ek::Index(b, i) => Some(from(b, ids)? + konst(i)?),
+                _ => None,
+            },
+            Ek::Bin(BinOp::Add, a, b) if a.ty.is_ptr() => Some(from(a, ids)? + konst(b)?),
+            _ => None,
+        }
+    }
+    let known = |f: &Function, i: usize| -> Option<i128> {
+        let name = &f.params.get(i)?.name;
+        f.words
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(name.as_str())?.strip_prefix('[')?.strip_suffix(']'))?
+            .parse()
+            .ok()
+    };
+    for _ in 0..8 {
+        let mut found = vec![];
+        for (k, f) in p.functions.iter().enumerate() {
+            for v in &f.params {
+                let struct_or_void = matches!(v.ty.pointee(), None | Some(Ty::Struct(_) | Ty::Void | Ty::Ptr(_)));
+                let told = f
+                    .words
+                    .split_whitespace()
+                    .any(|w| w.strip_prefix(v.name.as_str()).is_some_and(|w| w.starts_with(['[', ':'])));
+                if struct_or_void || told {
+                    continue;
+                }
+                let mut ids = HashSet::from([v.id]);
+                for l in locals(f) {
+                    if l.init.as_ref().is_some_and(|e| matches!(&strip(e).k, Ek::Var(id, _) if *id == v.id)) {
+                        ids.insert(l.id);
+                    }
+                }
+                let (mut uses, mut fixed, mut most) = (0, ids.len() - 1, 0);
+                walk_fn(f, &mut |e| match &e.k {
+                    Ek::Var(id, _) if ids.contains(id) => uses += 1,
+                    Ek::Index(b, i) => {
+                        if let (Some(a), Some(n)) = (from(b, &ids), konst(i)) {
+                            fixed += 1;
+                            most = most.max(a + n + 1);
+                        }
+                    }
+                    Ek::Un(UnOp::Deref, b) => {
+                        if let Some(a) = from(b, &ids) {
+                            fixed += 1;
+                            most = most.max(a + 1);
+                        }
+                    }
+                    Ek::Un(UnOp::Addr, x) if matches!(x.k, Ek::Index(..)) && from(e, &ids).is_some() => fixed -= 1,
+                    Ek::Call(name, args) => {
+                        let g = p.functions.iter().find(|g| &g.name == name);
+                        for (j, a) in args.iter().enumerate() {
+                            if let (Some(at), Some(n)) = (from(a, &ids), g.and_then(|g| known(g, j))) {
+                                fixed += 1;
+                                most = most.max(at + n);
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+                if uses == fixed && most > 0 {
+                    found.push((k, format!(" {}[{most}]", v.name)));
+                }
+            }
+        }
+        if found.is_empty() {
+            break;
+        }
+        for (k, w) in found {
+            p.functions[k].words += &w;
+        }
+    }
 }

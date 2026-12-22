@@ -24,8 +24,36 @@ pub struct Output {
     pub plans: BTreeMap<String, FnPlan>,
 }
 
+/// Safe Rust where it fits, raw pointers where it does not, a refusal where neither does.
 pub fn translate(p: &Program) -> Output {
-    let plans = plan(p);
+    translate_with(p, BTreeMap::new())
+}
+
+/// `raw`: functions that are known not to fit the safe tier.
+pub fn translate_with(p: &Program, mut raw: BTreeMap<String, Refusal>) -> Output {
+    let points = |f: &Function| {
+        let mut any = f.ret.is_ptr() || f.params.iter().any(|v| v.ty.is_ptr());
+        walk_fn(f, &mut |e| any |= e.ty.is_ptr());
+        any
+    };
+    loop {
+        let o = translate_once(p, &raw);
+        let before = raw.len();
+        for f in p.functions.iter().filter(|f| points(f)) {
+            if let (Some(r), true) =
+                (o.refused.iter().find(|r| r.name == f.name), o.plans.get(&f.name).is_some_and(|p| p.raw.is_none()))
+            {
+                raw.entry(f.name.clone()).or_insert(r.refusal.clone());
+            }
+        }
+        if raw.len() == before {
+            return o;
+        }
+    }
+}
+
+fn translate_once(p: &Program, forced: &BTreeMap<String, Refusal>) -> Output {
+    let plans = plan(p, forced);
     let mut out = Output { refused: p.refused.clone(), ..Default::default() };
     let mut used = HashSet::new();
     for f in &p.functions {
@@ -132,15 +160,39 @@ fn zero(t: &Ty, structs: &[StructDef]) -> RE {
         Ty::Array(t, n) => RE::Repeat(Box::new(zero(t, structs)), *n),
         Ty::Struct(s) => {
             let d = structs.iter().find(|d| &d.name == s).unwrap();
+            if holds_union(t, structs) {
+                return RE::Call(format!("std::mem::zeroed::<{}>", rt(t).show()), vec![]);
+            }
             RE::Struct(struct_name(s), d.fields.iter().map(|f| (safe_name(&f.name), zero(&f.ty, structs))).collect())
         }
         _ => RE::Code("()".into()),
     }
 }
 
+fn holds_union(t: &Ty, structs: &[StructDef]) -> bool {
+    match t {
+        Ty::Array(t, _) => holds_union(t, structs),
+        Ty::Struct(s) => structs
+            .iter()
+            .find(|d| &d.name == s)
+            .is_some_and(|d| d.union || d.fields.iter().any(|f| holds_union(&f.ty, structs))),
+        _ => false,
+    }
+}
+
+/// The three C functions that hand out memory. The names are the C library's.
+pub const HEAP: &str = "extern \"C\" {
+    pub fn malloc(size: usize) -> *mut u8;
+    pub fn calloc(count: usize, size: usize) -> *mut u8;
+    pub fn realloc(old: *mut u8, size: usize) -> *mut u8;
+    pub fn free(memory: *mut u8);
+}
+
+";
+
 fn prelude(p: &Program, used: &HashSet<String>) -> String {
-    let mut o = String::new();
-    let mut wanted: HashSet<String> = used.clone();
+    let mut o = String::from(if used.contains("#heap") { HEAP } else { "" });
+    let mut wanted: HashSet<String> = used.iter().filter(|u| *u != "#heap").cloned().collect();
     // Structs inside structs.
     loop {
         let n = wanted.len();
@@ -162,22 +214,24 @@ fn prelude(p: &Program, used: &HashSet<String>) -> String {
     }
     let mut hidden: Vec<&String> =
         wanted.iter().filter(|w| p.structs.iter().all(|d| d.name != **w || d.bad.is_some())).collect();
-    hidden.retain(|w| !p.consts.iter().any(|c| c.name == **w));
+    hidden.retain(|w| !p.consts.iter().chain(&p.globals).any(|c| c.name == **w));
     hidden.sort();
     for h in hidden {
         o += "/// Only ever passed around by pointer.\n#[derive(Clone, Copy, Debug, PartialEq)]\n#[repr(C)]\n";
         o += &format!("pub struct {} {{\n    _hidden: [u8; 0],\n}}\n\n", struct_name(h));
     }
     for d in p.structs.iter().filter(|d| wanted.contains(&d.name) && d.bad.is_none()) {
-        o += "#[derive(Clone, Copy, Debug, PartialEq)]\n#[repr(C)]\n";
-        o += &format!("pub struct {} {{\n", struct_name(&d.name));
+        let mixed = holds_union(&Ty::Struct(d.name.clone()), &p.structs);
+        o += if mixed { "#[derive(Clone, Copy)]" } else { "#[derive(Clone, Copy, Debug, PartialEq)]" };
+        o += &format!("\n#[repr(C)]\npub {} {} {{\n", if d.union { "union" } else { "struct" }, struct_name(&d.name));
         for f in &d.fields {
             o += &format!("    pub {}: {},\n", safe_name(&f.name), rt(&f.ty).show());
         }
         o += "}\n\n";
     }
     let none = BTreeMap::new();
-    for c in p.consts.iter().filter(|c| wanted.contains(&c.name)) {
+    let all = p.consts.iter().map(|c| (c, true)).chain(p.globals.iter().map(|g| (g, false)));
+    for (c, fixed) in all.filter(|c| wanted.contains(&c.0.name)) {
         let dummy = Function {
             name: String::new(),
             ret: Ty::Void,
@@ -189,9 +243,18 @@ fn prelude(p: &Program, used: &HashSet<String>) -> String {
             words: String::new(),
         };
         let cx = Tr::blank(&dummy, p, &none);
-        if let Ok(e) = cx.init(c.init.as_ref().unwrap(), &c.ty) {
+        let value = match &c.init {
+            Some(e) => cx.init(e, &c.ty),
+            None if holds_union(&c.ty, &p.structs) => Ok(RE::Code("unsafe { std::mem::zeroed() }".into())),
+            None => Ok(zero(&c.ty, &p.structs)),
+        };
+        if let Ok(e) = value {
             // A table needs one fixed place in memory, or pointers into it would go stale.
-            let word = if matches!(c.ty, Ty::Array(..)) { "static" } else { "const" };
+            let word = match c.ty {
+                _ if !fixed => "pub static mut",
+                Ty::Array(..) => "static",
+                _ => "const",
+            };
             o += &format!("{word} {}: {} = {};\n\n", c.name.to_uppercase(), rt(&c.ty).show(), e.show(true));
         }
     }
@@ -510,13 +573,33 @@ impl<'a> Tr<'a> {
             params.push(RParam { name: self.name(p.id), ty, mutable });
         }
         self.note(&self.f.ret);
+        let mut lends = None;
+        let ret = match self.plan.ret {
+            Some((kind, null)) if !self.raw() => {
+                let elem = Box::new(self.f.ret.pointee().map(rt).unwrap());
+                let t = match kind {
+                    RetPtr::Text => RT::Text,
+                    RetPtr::Made => RT::Vec(elem),
+                    RetPtr::Rest(id) => {
+                        lends = self.f.params.iter().position(|p| p.id == id);
+                        RT::Slice(elem, self.plan.written.contains(&id))
+                    }
+                };
+                if null {
+                    RT::Opt(Box::new(t))
+                } else {
+                    t
+                }
+            }
+            _ => rt(&self.f.ret),
+        };
         let skip = if self.raw() { 0 } else { self.plan.guards };
         for s in &self.f.body[..skip] {
             let Some((parts, ret)) = guard(s) else {
                 self.stmt(s, &mut body)?;
                 continue;
             };
-            let els = vec![RS::Return(ret.map(|e| self.typed(e, &self.f.ret)).transpose()?)];
+            let els = vec![RS::Return(ret.map(|e| self.result(e)).transpose()?)];
             for p in parts {
                 match null_test(p) {
                     Some((Expr { k: Ek::Var(id, _), .. }, _)) => {
@@ -547,7 +630,34 @@ impl<'a> Tr<'a> {
             p.mutable = matches!(p.ty, RT::Struct(_)) || body.iter().map(|s| sets(s, &p.name)).sum::<u32>() > 0;
         }
         tidy_tail(&mut body);
-        Ok(RFn { name: safe_name(&self.f.name), params, ret: rt(&self.f.ret), body, is_unsafe: self.raw() })
+        Ok(RFn { name: safe_name(&self.f.name), params, ret, body, is_unsafe: self.raw(), lends })
+    }
+
+    /// The value of a `return`.
+    fn result(&self, e: &Expr) -> R<RE> {
+        if !self.f.ret.is_ptr() {
+            return self.typed(e, &self.f.ret);
+        }
+        if self.raw() {
+            return self.raw_ptr(e);
+        }
+        let Some((kind, null)) = self.plan.ret else { return no(e.line, "returning this pointer") };
+        if let Ek::Cond(c, a, b) = &strip(e).k {
+            return Ok(RE::If(Box::new(self.cond(c)?), Box::new(self.result(a)?), Box::new(self.result(b)?)));
+        }
+        if root(e) == Root::Null {
+            return Ok(RE::var("None"));
+        }
+        let v = match (kind, self.ptr(e)?) {
+            (RetPtr::Made | RetPtr::Text, Pv::Safe { buf, off: None, .. }) => buf,
+            (RetPtr::Rest(_), Pv::Safe { buf, off: None, one: false, .. }) => buf,
+            (RetPtr::Rest(id), Pv::Safe { buf, off: Some(o), one: false, .. }) => {
+                let rest = buf.index(RE::Range(Some(Box::new(o)), None, false));
+                RE::Ref(self.plan.written.contains(&id), Box::new(rest))
+            }
+            _ => return no(e.line, "returning this pointer"),
+        };
+        Ok(if null { RE::Call("Some".into(), vec![v]) } else { v })
     }
 
     // ------------------------------------------------------------ statements
@@ -579,12 +689,13 @@ impl<'a> Tr<'a> {
                 }
             }
             Sk::Return(None) => out.push(RS::Return(None)),
+            Sk::Return(Some(e)) if self.f.ret.is_ptr() => out.push(RS::Return(Some(self.result(e)?))),
             Sk::Return(Some(e)) => {
                 let mut h = self.hoist(&[e]);
                 let v = coerce(self.val_h(e, &h)?, &rt(&self.f.ret));
                 out.extend(self.steps(&h, true)?);
                 // `x++` on a local has no effect after `return`.
-                h.retain(|m| !matches!(m.place.k, Ek::Var(..)));
+                h.retain(|m| !matches!(m.place.k, Ek::Var(id, _) if !self.global(id)));
                 let after = self.steps(&h, false)?;
                 if after.is_empty() {
                     out.push(RS::Return(Some(v)));
@@ -994,6 +1105,10 @@ impl<'a> Tr<'a> {
                         });
                     }
                 }
+                Some(Ptr::Row) => {
+                    let init = v.init.as_ref().map(|e| self.row(e)).transpose()?;
+                    out.push(RS::Let { mutable: false, name, ty: None, init });
+                }
                 _ => return no(v.line, format!("the pointer `{}` could not be followed", v.name)),
             }
             return Ok(());
@@ -1034,7 +1149,27 @@ impl<'a> Tr<'a> {
         Ok(())
     }
 
+    fn row(&self, e: &Expr) -> R<RE> {
+        match &strip(e).k {
+            Ek::Cast(CastKind::Decay, a) => Ok(RE::Ref(false, Box::new(self.place(a)?))),
+            _ => no(e.line, "this pointer into a table"),
+        }
+    }
+
     fn init(&self, e: &Expr, t: &Ty) -> R<RE> {
+        if t.is_ptr() {
+            // A blank function is the setting for constants, which have no code around them.
+            return match (&e.k, root(e)) {
+                (Ek::Zero, _) | (_, Root::Null) => Ok(zero(t, &self.p.structs)),
+                _ if self.raw() => self.raw_ptr(e),
+                _ => no(e.line, "a pointer inside a constant"),
+            };
+        }
+        if let (Ek::Init(_), Ty::Struct(s)) = (&e.k, t) {
+            if self.p.structs.iter().any(|d| &d.name == s && d.union) {
+                return no(e.line, "a starting value for a union");
+            }
+        }
         match (&e.k, t) {
             (Ek::Zero, _) => Ok(zero(t, &self.p.structs)),
             (Ek::Str(s), Ty::Array(el, n)) => {
@@ -1108,11 +1243,15 @@ impl<'a> Tr<'a> {
             }
             same == 1
                 && match &m.place.k {
-                    Ek::Var(id, _) => !self.plan.addr_taken.contains(id),
+                    Ek::Var(id, _) => !self.plan.addr_taken.contains(id) && !(call && self.global(*id)),
                     _ => !call && !self.raw(),
                 }
         });
         found
+    }
+
+    fn global(&self, id: DeclId) -> bool {
+        self.p.globals.iter().any(|g| g.id == id)
     }
 
     fn steps(&self, h: &[Moved], pre: bool) -> R<Vec<RS>> {
@@ -1184,6 +1323,10 @@ impl<'a> Tr<'a> {
     /// An expression used only for what it does.
     fn effect(&self, e: &Expr, out: &mut Vec<RS>) -> R<()> {
         match &e.k {
+            Ek::Cast(CastKind::ToVoid, x) if matches!(x.k, Ek::Call(..) | Ek::Cast(CastKind::ToVoid, _)) => {
+                self.effect(x, out)?
+            }
+            Ek::Cast(CastKind::ToVoid, x) if x.ty.is_ptr() => {}
             Ek::Cast(CastKind::ToVoid, x) => {
                 let (v, _) = self.val(x)?;
                 if !v.pure() {
@@ -1202,6 +1345,9 @@ impl<'a> Tr<'a> {
                 out.extend(self.steps(&h, false)?);
             }
             Ek::Assign(l, r) => {
+                if l.ty.is_ptr() {
+                    return self.assign_ptr(l, r, e.line, out);
+                }
                 if let Ek::Assign(..) = &r.k {
                     // `a = b = c`
                     self.effect(r, out)?;
@@ -1212,9 +1358,6 @@ impl<'a> Tr<'a> {
                     }
                     out.push(RS::Assign(p, coerce(v, &rt(&l.ty))));
                     return Ok(());
-                }
-                if l.ty.is_ptr() {
-                    return self.assign_ptr(l, r, e.line, out);
                 }
                 let h = self.hoist(&[l, r]);
                 let v = coerce(self.val_h(r, &h)?, &rt(&l.ty));
@@ -1297,6 +1440,9 @@ impl<'a> Tr<'a> {
                 }
                 out.extend(self.steps(&h, false)?);
             }
+            Ek::Call(name, args) if name == "assert" && !self.plans.contains_key(name) => {
+                out.push(RS::Expr(RE::Call("assert!".into(), vec![self.cond(&args[0])?])));
+            }
             Ek::Call(name, args) => {
                 if let Some(s) = self.library_stmt(name, args, e.line)? {
                     out.push(s);
@@ -1333,6 +1479,7 @@ impl<'a> Tr<'a> {
         }
         let Ek::Var(id, _) = &l.k else { return no(line, "storing a pointer") };
         match self.plan.ptrs.get(id) {
+            Some(Ptr::Row) => out.push(RS::Assign(RE::Var(self.name(*id)), self.row(r)?)),
             Some(Ptr::Owner { .. }) if root(r) == Root::Heap => {
                 let v = self.alloc(r, l.ty.pointee().unwrap())?;
                 out.push(RS::Assign(RE::Var(self.name(*id)), v));
@@ -1357,10 +1504,12 @@ impl<'a> Tr<'a> {
             return Ok(None);
         }
         if self.raw() {
-            if name == "free" {
-                return no(line, "`free` together with raw pointers");
-            }
             let bytes = RT::Raw(Box::new(RT::Int(IntTy::new(8, false))));
+            if name == "free" {
+                self.used.borrow_mut().insert("#heap".into());
+                let p = self.raw_ptr(bare(&args[0]))?.cast(bytes);
+                return Ok(Some(RS::Expr(RE::Call("free".into(), vec![p]))));
+            }
             let to = self.raw_ptr(bare(&args[0]))?.cast(bytes.clone());
             let n = coerce(self.val(&args[2])?, &RT::Int(IntTy::USIZE));
             return Ok(Some(RS::Expr(if name == "memset" {
@@ -1531,6 +1680,7 @@ impl<'a> Tr<'a> {
                         let off = self.pos.get(id).map(|n| RE::Var(n.clone()));
                         Ok(Pv::Safe { buf, off, one: false, is_ref: false, id: Some(b) })
                     }
+                    Some(Ptr::Row) => Ok(Pv::Safe { buf, off: None, one: false, is_ref: true, id: Some(b) }),
                     None => no(e.line, "a pointer this tool cannot follow"),
                 }
             }
@@ -1630,6 +1780,7 @@ impl<'a> Tr<'a> {
                 let p = self.raw_ptr(x)?;
                 p.cast(rt(&e.ty))
             }
+            Ek::Cast(CastKind::PtrNumber, x) => coerce(self.val(x)?, &RT::Int(IntTy::USIZE)).cast(rt(&e.ty)),
             Ek::Cast(CastKind::Null, _) => RE::Code("std::ptr::null_mut()".into()),
             Ek::Cast(CastKind::Decay, a) => {
                 if let Ek::Str(s) = &a.k {
@@ -1678,7 +1829,58 @@ impl<'a> Tr<'a> {
                     RE::Block(b, Box::new(RE::Var(n)))
                 }
             }
-            Ek::Call(f, _) => return no(e.line, format!("memory from `{f}` with a pointer this tool cannot follow")),
+            Ek::Call(f, args)
+                if matches!(f.as_str(), "malloc" | "calloc" | "realloc") && !self.plans.contains_key(f) =>
+            {
+                self.used.borrow_mut().insert("#heap".into());
+                let size = RT::Int(IntTy::USIZE);
+                let mut v = vec![];
+                for a in args {
+                    v.push(if a.ty.is_ptr() { self.raw_ptr(a)? } else { coerce(self.val(a)?, &size) });
+                }
+                RE::Call(f.clone(), v)
+            }
+            Ek::Call(f, args) => {
+                let v = self.call(f, args, e)?.0;
+                match self.plans.get(f).and_then(|p| p.ret.filter(|_| p.raw.is_none())) {
+                    None => v,
+                    Some((RetPtr::Text, null)) => {
+                        let signed = e.ty.pointee().and_then(|t| t.int()).is_some_and(|i| i.signed);
+                        let to = if signed { ".cast::<i8>()" } else { "" };
+                        if null {
+                            let f = RE::Code(format!("|s| s.as_ptr().cast_mut(){to}"));
+                            v.method("map_or", vec![RE::Code("std::ptr::null_mut()".into()), f])
+                        } else {
+                            v.method(&format!("as_ptr().cast_mut{}", if signed { "().cast::<i8>" } else { "" }), vec![])
+                        }
+                    }
+                    Some((RetPtr::Rest(id), null)) => {
+                        let m = self.plans[f].written.contains(&id);
+                        let get = if m { "as_mut_ptr()" } else { "as_ptr().cast_mut()" };
+                        if null {
+                            let f = RE::Code(format!("|s| s.{get}"));
+                            v.method("map_or", vec![RE::Code("std::ptr::null_mut()".into()), f])
+                        } else {
+                            v.method(get.trim_end_matches("()"), vec![])
+                        }
+                    }
+                    Some(_) => return no(e.line, format!("the pointer that `{f}` returns")),
+                }
+            }
+            Ek::Assign(l, r) => {
+                let p = self.place(l)?;
+                if !p.pure() {
+                    return no(e.line, "an assignment used as a value, to a place with side effects");
+                }
+                let mut s = vec![];
+                self.assign_ptr(l, r, e.line, &mut s)?;
+                RE::Block(s, Box::new(p))
+            }
+            Ek::Bin(BinOp::Comma, a, b) => {
+                let mut s = vec![];
+                self.effect(a, &mut s)?;
+                RE::Block(s, Box::new(self.raw_ptr(b)?))
+            }
             _ => return no(e.line, "this pointer expression"),
         })
     }
@@ -1914,6 +2116,10 @@ impl<'a> Tr<'a> {
                 let (a, b) = (coerce(self.val(a)?, &t), coerce(self.val(b)?, &t));
                 (RE::If(Box::new(self.cond(c)?), Box::new(a), Box::new(b)), t)
             }
+            Ek::Cast(CastKind::PtrNumber, x) if self.raw() => {
+                let us = RT::Int(IntTy::USIZE);
+                (coerce((self.raw_ptr(x)?.cast(us.clone()), us), &rt(&e.ty)), rt(&e.ty))
+            }
             Ek::Cast(CastKind::Int | CastKind::Float, x) => (coerce(self.val(x)?, &rt(&e.ty)), rt(&e.ty)),
             Ek::Cast(..) => return no(e.line, "this conversion"),
             Ek::IncDec { pre, inc, e: x } => {
@@ -2023,6 +2229,19 @@ impl<'a> Tr<'a> {
 
     fn call(&self, f: &str, args: &[Expr], e: &Expr) -> R<V> {
         let Some(pl) = self.plans.get(f) else {
+            if let Some((m, bits, int)) = bit_trick(f) {
+                let t = Ty::Int(IntTy::new(bits, false));
+                let v = self.typed(&args[0], &t)?;
+                // For 0 the C has no answer, and neither do we.
+                let v = if m.ends_with("zeros") {
+                    let set = RE::Call(format!("std::num::NonZeroU{bits}::new"), vec![v]);
+                    set.method("unwrap", vec![]).method(m, vec![])
+                } else {
+                    v.method(m, vec![])
+                };
+                let got = if int { RT::Int(IntTy::new(32, false)) } else { rt(&t) };
+                return Ok((coerce((v, got), &rt(&e.ty)), rt(&e.ty)));
+            }
             if let Some((m, bits)) = exact_math(f) {
                 let t = Ty::Float(bits);
                 return Ok((self.typed(&args[0], &t)?.method(m, vec![]), rt(&t)));
@@ -2035,6 +2254,34 @@ impl<'a> Tr<'a> {
                 }
                 "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "exp" | "log" | "log10" | "pow" => {
                     no(e.line, format!("`{f}`, whose last digit depends on the math library"))
+                }
+                "strcmp" if self.raw() => {
+                    let text = |a: &Expr| {
+                        let p = self.raw_ptr(a)?.cast(RT::Raw(Box::new(RT::Int(IntTy::new(8, true)))));
+                        Ok(RE::Call("std::ffi::CStr::from_ptr".into(), vec![p]))
+                    };
+                    let b = text(&args[1])?;
+                    let c = text(&args[0])?.method("cmp", vec![b]);
+                    Ok((c.cast(RT::Int(IntTy::I32)), RT::Int(IntTy::I32)))
+                }
+                "memcmp" if self.raw() => {
+                    let n = coerce(self.val(&args[2])?, &RT::Int(IntTy::USIZE));
+                    if !n.pure() {
+                        return no(e.line, "a side effect inside a length");
+                    }
+                    let bytes = |a: &Expr| {
+                        let p = self.raw_ptr(a)?.cast(RT::Raw(Box::new(RT::Int(IntTy::new(8, false)))));
+                        Ok(RE::Call("std::slice::from_raw_parts".into(), vec![p, n.clone()]))
+                    };
+                    let b = bytes(&args[1])?;
+                    let c = bytes(&args[0])?.method("cmp", vec![b]);
+                    Ok((c.cast(RT::Int(IntTy::I32)), RT::Int(IntTy::I32)))
+                }
+                "_rotl" | "_rotr" | "_lrotl" | "_lrotr" | "_rotl64" | "_rotr64" => {
+                    let t = Ty::Int(IntTy::new(if f.ends_with("64") { 64 } else { 32 }, false));
+                    let by = coerce(self.val(&args[1])?, &RT::Int(IntTy::new(32, false)));
+                    let way = if f.contains("rotl") { "rotate_left" } else { "rotate_right" };
+                    Ok((self.typed(&args[0], &t)?.method(way, vec![by]), rt(&t)))
                 }
                 "abs" => {
                     Ok((coerce(self.val(&args[0])?, &RT::Int(IntTy::I32)).method("abs", vec![]), RT::Int(IntTy::I32)))
@@ -2069,8 +2316,9 @@ impl<'a> Tr<'a> {
                 }
             }
         }
+        let lent = if self.raw() && pl.raw.is_none() { lends(cf, pl) } else { None };
         let mut out = vec![];
-        for (a, p) in args.iter().zip(&cf.params) {
+        for (i, (a, p)) in args.iter().zip(&cf.params).enumerate() {
             if !a.ty.is_ptr() {
                 out.push(self.typed(a, &p.ty)?);
                 continue;
@@ -2088,6 +2336,10 @@ impl<'a> Tr<'a> {
                     return no(a.line, "passing NULL to a function that does not check for it");
                 }
                 out.push(RE::var("None"));
+                continue;
+            }
+            if let Some(Some(how)) = lent.as_ref().map(|l| &l[i]) {
+                out.push(self.lend(a, p, how, args, cf, (m, *nullable))?);
                 continue;
             }
             let r = |e| RE::Ref(m, Box::new(e));
@@ -2113,10 +2365,96 @@ impl<'a> Tr<'a> {
         Ok((c, rt(&cf.ret)))
     }
 
+    /// A reference or slice for a call from `unsafe` code into a safe function.
+    fn lend(&self, a: &Expr, p: &Var, how: &Lend, args: &[Expr], cf: &Function, kind: (bool, bool)) -> R<RE> {
+        let (m, nullable) = kind;
+        let some = |v: RE| if nullable { RE::Call("Some".into(), vec![v]) } else { v };
+        // A whole local array needs no pointer at all.
+        if let (Ek::Cast(CastKind::Decay, x), Lend::Many(n)) = (&strip(a).k, how) {
+            if let (Ek::Var(id, _), Ty::Array(_, size), [(k, vars)]) = (&x.k, &x.ty, n.0.as_slice()) {
+                if vars.is_empty() && *k <= *size as i128 && !self.global(*id) && strip(a).ty == p.ty {
+                    return Ok(some(RE::Ref(m, Box::new(self.place(x)?))));
+                }
+            }
+        }
+        if let (Ek::Un(UnOp::Addr, x), Lend::One) = (&strip(a).k, how) {
+            if matches!(x.k, Ek::Var(id, _) if !self.global(id)) {
+                return Ok(some(RE::Ref(m, Box::new(self.place(x)?))));
+            }
+        }
+        let mut v = self.raw_ptr(a)?;
+        if a.ty != p.ty {
+            v = v.cast(rt(&p.ty));
+        }
+        if let (Lend::One, true) = (how, nullable) {
+            return Ok(v.method(if m { "as_mut" } else { "as_ref" }, vec![]));
+        }
+        if *how == Lend::One {
+            return Ok(RE::Ref(m, Box::new(RE::Deref(Box::new(v)))));
+        }
+        let mut before = vec![];
+        if !v.pure() {
+            let n = self.label("lent");
+            before.push(RS::Let { mutable: false, name: n.clone(), ty: None, init: Some(v) });
+            v = RE::Var(n);
+        }
+        let us = RT::Int(IntTy::USIZE);
+        let size = match how {
+            Lend::Many(n) => {
+                let mut sum: Option<RE> = None;
+                for (k, vars) in &n.0 {
+                    let mut product = (*k != 1 || vars.is_empty()).then(|| RE::usize(*k));
+                    for s in vars {
+                        let crate::contract::Size::Param(i) = s else { return no(a.line, "this length") };
+                        let e = self.typed(&args[*i], &cf.params[*i].ty)?;
+                        if !e.pure() {
+                            return no(a.line, "a side effect inside a length");
+                        }
+                        // C treats a negative count as nothing to do.
+                        let signed = cf.params[*i].ty.int().is_some_and(|t| t.signed);
+                        let e = if signed && !matches!(e, RE::Lit(..)) {
+                            e.method("max", vec![RE::Lit(0, cf.params[*i].ty.int().unwrap())])
+                        } else {
+                            e
+                        };
+                        let e = coerce((e, rt(&cf.params[*i].ty)), &us);
+                        product = Some(match product {
+                            None => e,
+                            Some(p) => RE::Bin(BinOp::Mul, Box::new(p), Box::new(e)),
+                        });
+                    }
+                    let p = product.unwrap();
+                    sum = Some(match sum {
+                        None => p,
+                        Some(s) => RE::Bin(BinOp::Add, Box::new(s), Box::new(p)),
+                    });
+                }
+                sum.unwrap_or(RE::usize(0))
+            }
+            _ => {
+                let chars = v.clone().cast(RT::Raw(Box::new(RT::Int(IntTy::new(8, true)))));
+                let s = RE::Call("std::ffi::CStr::from_ptr".into(), vec![chars]);
+                let n = s.method("to_bytes_with_nul", vec![]).method("len", vec![]);
+                n
+            }
+        };
+        let null = v.clone().method("is_null", vec![]);
+        let slice = RE::Call(format!("std::slice::from_raw_parts{}", if m { "_mut" } else { "" }), vec![v, size]);
+        let slice = if nullable {
+            RE::If(Box::new(null), Box::new(RE::var("None")), Box::new(RE::Call("Some".into(), vec![slice])))
+        } else {
+            slice
+        };
+        Ok(if before.is_empty() { slice } else { RE::Block(before, Box::new(slice)) })
+    }
+
     /// A raw pointer for a call from safe code into an `unsafe` helper.
     fn to_raw(&self, a: &Expr) -> R<RE> {
         if self.raw() {
             return self.raw_ptr(a);
+        }
+        if let Ek::Cast(CastKind::PtrBits, x) = &strip(a).k {
+            return Ok(self.to_raw(x)?.cast(rt(&a.ty)));
         }
         let written = ptr_owner(a).is_some_and(|id| self.plan.written.contains(&base(id, &self.plan)));
         match self.ptr(a)? {
@@ -2132,6 +2470,10 @@ impl<'a> Tr<'a> {
                 })
             }
             Pv::Addr(x) => Ok(RE::Call("std::ptr::addr_of_mut!".into(), vec![x])),
+            Pv::Safe { buf, one: true, .. } if written => Ok(RE::Call("std::ptr::from_mut".into(), vec![buf])),
+            Pv::Safe { buf, one: true, .. } => {
+                Ok(RE::Call("std::ptr::from_ref".into(), vec![buf]).method("cast_mut", vec![]))
+            }
             _ => no(a.line, "handing this pointer to an `unsafe` helper"),
         }
     }

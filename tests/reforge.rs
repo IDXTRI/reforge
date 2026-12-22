@@ -74,19 +74,68 @@ fn memory_mistakes_are_named() {
 
 #[test]
 fn what_we_cannot_do_is_refused() {
-    let (_, text) = reforge("hard", &["check", "samples/hard.c", "--cases", "3000"]);
+    let (code, text) = reforge("hard", &["check", "samples/hard.c", "--cases", "3000"]);
     for (name, why) in [
-        ("list_sum", "a pointer inside a struct"),
-        ("average", "floating-point"),
-        ("next_id", "global variable"),
         ("parse_sign", "`goto`"),
-        ("score", "falls into the next"),
         ("hello", "`printf`"),
-        ("copy_of", "returning a pointer"),
+        ("apply", "a call through a pointer"),
+        ("wave", "`sin`"),
+        ("call_count", "cannot reach it"),
     ] {
         assert!(line(&text, "unchecked", name).contains(why), "{text}");
     }
+    assert_eq!((code, count(&text, "matches")), (0, 5), "{text}");
     assert!(line(&text, "matches", "hash_words").contains("[unsafe]"));
+}
+
+#[test]
+fn decimals_lists_and_globals_match() {
+    let (code, text) = reforge("decimals", &["check", "samples/decimals.c", "--cases", "3000"]);
+    assert_eq!((code, count(&text, "matches")), (0, 7), "{text}");
+    assert!(!text.contains("[unsafe]"), "{text}");
+    let (code, text) = reforge("linked", &["check", "samples/linked.c", "--cases", "3000"]);
+    assert_eq!((code, count(&text, "matches")), (0, 13), "{text}");
+    assert!(text.contains("an `assert` that does not hold"), "{text}");
+}
+
+/// Somebody else's code, unchanged: everything it hashes with becomes safe Rust.
+#[test]
+fn blake3_becomes_safe() {
+    let (code, text) = reforge("blake3", &["check", "samples/blake3/blake3_portable.c", "--cases", "3000"]);
+    assert_eq!((code, count(&text, "matches")), (0, 17), "{text}");
+    assert_eq!(text.matches("[unsafe]").count(), 1, "{text}");
+    assert!(line(&text, "unchecked", "blake3_hash_many_portable").contains("nothing says how long"));
+}
+
+/// The tester must see mistakes in every place it reads: new memory, links, globals.
+#[test]
+fn wrong_links_and_globals_are_caught() {
+    let d = out("wrong-links");
+    let (c, rs) = (d.join("links.c"), d.join("links.rs"));
+    let old = "#include <stdlib.h>\nstruct node { int value; struct node *next; };\nint hits;\n\
+        struct node *push(struct node *head, int value)\n{\n    struct node *n = malloc(sizeof *n);\n    if (!n) return head;\n    \
+        n->value = value;\n    n->next = head;\n    return n;\n}\nint hit(int by)\n{\n    hits = by;\n    return 1;\n}\n";
+    std::fs::write(&c, old).unwrap();
+    let c = c.to_str().unwrap();
+    let to = |f: &str| {
+        let (code, text) = reforge("wrong-links", &["translate", c, "-o", rs.to_str().unwrap()]);
+        assert_eq!(code, 0, "{text}");
+        let good = std::fs::read_to_string(&rs).unwrap();
+        let (a, b) = f.split_once(" => ").unwrap();
+        assert!(good.contains(a), "no `{a}` in:\n{good}");
+        std::fs::write(&rs, good.replace(a, b)).unwrap();
+        reforge("wrong-links", &["check", c, "--rust", rs.to_str().unwrap(), "--cases", "2000"])
+    };
+    for (change, wrong) in [
+        ("(*n).value = value => (*n).value = value + (value == 7) as i32", "push"),
+        ("(*n).next = head => (*n).next = if value == 7 { n } else { head }", "push"),
+        ("HITS = by => HITS = by & !64", "hit"),
+    ] {
+        let (code, text) = to(change);
+        assert_eq!(code, 1, "{change}\n{text}");
+        line(&text, "DIFFERS", wrong);
+    }
+    assert_eq!(to("(*n).value = value => (*n).value = value").0, 0);
 }
 
 /// A person's own Rust can be tested too, and one wrong branch is found with a small input.

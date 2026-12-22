@@ -17,6 +17,8 @@ pub enum RT {
     Ref(Box<RT>, bool),
     Raw(Box<RT>),
     Opt(Box<RT>),
+    /// `&'static [u8]`
+    Text,
 }
 
 impl RT {
@@ -34,6 +36,7 @@ impl RT {
             RT::Ref(t, x) => format!("&{}{}", m(x), t.show()),
             RT::Raw(t) => format!("*mut {}", t.show()),
             RT::Opt(t) => format!("Option<{}>", t.show()),
+            RT::Text => "&'static [u8]".into(),
         }
     }
 }
@@ -120,6 +123,8 @@ pub struct RFn {
     pub ret: RT,
     pub body: Vec<RS>,
     pub is_unsafe: bool,
+    /// The parameter whose memory the result borrows.
+    pub lends: Option<usize>,
 }
 
 fn op_str(o: BinOp) -> &'static str {
@@ -488,13 +493,22 @@ pub fn tidy_tail(b: &mut Vec<RS>) {
 
 impl RFn {
     pub fn signature(&self) -> String {
+        // Rust asks for a name only if there is more than one place the result could come from.
+        let refs = self.params.iter().filter(|p| p.ty.show().contains('&')).count();
+        let lent = self.lends.filter(|_| refs > 1);
+        let named = |t: &RT, yes: bool| if yes { t.show().replacen('&', "&'a ", 1) } else { t.show() };
         let p: Vec<_> = self
             .params
             .iter()
-            .map(|p| format!("{}{}: {}", if p.mutable { "mut " } else { "" }, p.name, p.ty.show()))
+            .enumerate()
+            .map(|(i, p)| {
+                format!("{}{}: {}", if p.mutable { "mut " } else { "" }, p.name, named(&p.ty, lent == Some(i)))
+            })
             .collect();
-        let ret = if self.ret == RT::Unit { String::new() } else { format!(" -> {}", self.ret.show()) };
-        format!("pub {}fn {}({}){ret}", if self.is_unsafe { "unsafe " } else { "" }, self.name, p.join(", "))
+        let ret =
+            if self.ret == RT::Unit { String::new() } else { format!(" -> {}", named(&self.ret, lent.is_some())) };
+        let life = if lent.is_some() { "<'a>" } else { "" };
+        format!("pub {}fn {}{life}({}){ret}", if self.is_unsafe { "unsafe " } else { "" }, self.name, p.join(", "))
     }
     pub fn print(&self) -> String {
         let mut o = self.signature() + " ";

@@ -103,6 +103,9 @@ pub fn print_report(r: &FileReport) {
             }
             Verdict::Unchecked => println!("  unchecked  {}{tier}: {}", f.name, f.reason.as_deref().unwrap_or("")),
         }
+        if let Some(why) = &f.unsafe_why {
+            println!("               unsafe because {why}");
+        }
         for u in &o.undefined {
             let new = match (u.stopped, u.returned) {
                 (0, 0) => String::new(),
@@ -158,7 +161,7 @@ fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let Some(f) = files.get(i) else { break };
-                    let r = cfront::read(t, f).map(|p| translate::translate(&p));
+                    let r = read_c(t, f, &BTreeMap::new()).map(|p| translate::translate(&p));
                     out.lock().unwrap()[i] = Some(r);
                 });
             }
@@ -199,6 +202,19 @@ fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads a C file and adds what `--about` says about its functions.
+fn read_c(t: &Tools, f: &Path, about: &BTreeMap<String, String>) -> Result<cast::Program, String> {
+    let mut p = cfront::read(t, f)?;
+    for f in &mut p.functions {
+        if let Some(w) = about.get(&f.name) {
+            // Its own words come first; they win over a length written as `a[16]`.
+            f.words = format!("{w} {}", f.words);
+        }
+    }
+    plan::measure(&mut p);
+    Ok(p)
+}
+
 fn run(v: &[String]) -> Result<bool, String> {
     let Some(cmd) = v.first() else {
         print!("{HELP}");
@@ -217,7 +233,7 @@ fn run(v: &[String]) -> Result<bool, String> {
     let mut fine = true;
     match cmd.as_str() {
         "translate" => {
-            let p = cfront::read(&t, &a.files[0])?;
+            let p = read_c(&t, &a.files[0], &notes(&a, &a.files[0])?)?;
             let o = translate::translate(&p);
             std::fs::create_dir_all(&a.opt.out).map_err(|e| e.to_string())?;
             let text = check::rust_file(&t, &a.opt.out, "translated", &o);
@@ -232,15 +248,15 @@ fn run(v: &[String]) -> Result<bool, String> {
         "check" => {
             let given = a.rust.as_ref().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
             for f in &a.files {
-                let p = cfront::read(&t, f)?;
+                let p = read_c(&t, f, &notes(&a, f)?)?;
                 let r = check::check(&t, f, &p, given.as_deref(), &a.opt)?;
                 print_report(&r);
                 fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
             }
         }
         "recover" => {
-            let about = notes(&a)?;
             for f in &a.files {
+                let about = notes(&a, f)?;
                 let (r, file) = check::recover(&t, f, &about, &a.opt)?;
                 print_report(&r);
                 println!("  recovered C: {}", file.display());
@@ -259,13 +275,13 @@ fn run(v: &[String]) -> Result<bool, String> {
             t.exe(Path::new("."), &abs(&a.files[0])?, &abs(&to)?, level)?;
         }
         "report" => {
-            let about = notes(&a)?;
             let mut all = vec![];
             for f in &a.files {
+                let about = notes(&a, f)?;
                 let r = if f.extension().is_some_and(|e| e == "exe") {
                     check::recover(&t, f, &about, &a.opt)?.0
                 } else {
-                    check::check(&t, f, &cfront::read(&t, f)?, None, &a.opt)?
+                    check::check(&t, f, &read_c(&t, f, &about)?, None, &a.opt)?
                 };
                 print_report(&r);
                 fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
@@ -278,7 +294,7 @@ fn run(v: &[String]) -> Result<bool, String> {
         }
         "plant" => {
             for f in &a.files {
-                plant(&t, f, &notes(&a)?, &a.opt)?;
+                plant(&t, f, &notes(&a, f)?, &a.opt)?;
             }
         }
         "fuzz" => {
@@ -295,9 +311,11 @@ fn run(v: &[String]) -> Result<bool, String> {
     Ok(fine)
 }
 
-/// Lines such as `f_1000: a1[a2]`, telling what the arguments of a function are.
-fn notes(a: &Args) -> Result<BTreeMap<String, String>, String> {
-    let text = a.about.as_ref().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
+/// Lines such as `f_1000: a1[a2]`, telling what the arguments of a function are. They come from
+/// `--about FILE`, or else from a file next to the code: `crc.about` for `crc.c`.
+fn notes(a: &Args, of: &Path) -> Result<BTreeMap<String, String>, String> {
+    let beside = Some(of.with_extension("about")).filter(|p| p.is_file());
+    let text = a.about.clone().or(beside).map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
     let line = |l: &str| l.split_once(": ").map(|(a, b)| (a.trim().to_string(), b.trim().to_string()));
     Ok(text.unwrap_or_default().lines().filter_map(line).collect())
 }
@@ -306,7 +324,7 @@ fn plant(t: &Tools, f: &Path, about: &BTreeMap<String, String>, opt: &Options) -
     let r = if f.extension().is_some_and(|e| e == "exe") {
         check::plant_exe(t, f, about, opt)?
     } else {
-        check::plant(t, f, &cfront::read(t, f)?, opt)?
+        check::plant(t, f, &read_c(t, f, about)?, opt)?
     };
     let n = |k: &str| r.iter().filter(|m| m.result == k).count();
     println!(

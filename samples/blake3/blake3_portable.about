@@ -1,0 +1,5 @@
+g: state[16] a:0..15 b:0..15 c:0..15 d:0..15
+round_fn: msg[16] round:0..6
+rotr32: c:1..31
+highest_one: x:1..18446744073709551615
+hash_one_portable: input[blocks*64] blocks:0..8

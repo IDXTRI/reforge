@@ -64,25 +64,42 @@ pub fn slashes(p: &Path) -> String {
 
 /// Builds the runtime once per output folder.
 fn runtime(t: &Tools, dir: &Path) -> Result<(), String> {
-    std::fs::write(dir.join("rf_rt.c"), include_str!("../rt/rf_rt.c")).map_err(|e| e.to_string())?;
-    t.clang(dir, &["-O1", "-w", "-c", "rf_rt.c", "-o", "rf_rt.o"])
+    let (c, text) = (dir.join("rf_rt.c"), include_str!("../rt/rf_rt.c"));
+    if dir.join("rf_rt.o").is_file() && std::fs::read_to_string(&c).is_ok_and(|t| t == text) {
+        return Ok(());
+    }
+    std::fs::write(c, text).map_err(|e| e.to_string())?;
+    t.clang(dir, &["-O1", "-w", "-fms-runtime-lib=dll", "-c", "rf_rt.c", "-o", "rf_rt.o"])
 }
 
 /// The three builds of one C file. `names` become the entries of the call table.
-pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String]) -> Result<[String; 3], String> {
+pub fn build_c(
+    t: &Tools,
+    dir: &Path,
+    stem: &str,
+    source: &Path,
+    names: &[String],
+    prog: &Program,
+) -> Result<[String; 3], String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let table: Vec<String> = names.iter().map(|n| format!("(void *){n}")).collect();
     let unit = format!(
-        "#define malloc rf_malloc\n#define calloc rf_calloc\n#define free rf_free\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n\
-         __declspec(dllexport) void **rf_table(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n",
+        "#define malloc rf_malloc\n#define calloc rf_calloc\n#define free rf_free\n#define realloc rf_realloc\n#define _wassert rf_assert\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n\
+         __declspec(dllexport) void **rf_table(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n\
+         __declspec(dllexport) void **rf_globals(void)\n{{\n    static void *t[] = {{{} 0}};\n    return t;\n}}\n",
         slashes(source),
-        table.join(", ")
+        table.join(", "),
+        prog.globals
+            .iter()
+            .map(|g| if prog.hidden.contains(&g.id) { "0,".into() } else { format!("(void *)&{},", g.name) })
+            .collect::<String>()
     );
     // The same C, runtime and flags give the same builds, so keep them.
     let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
     let key = format!(
-        "{}\n{unit}\n{text}\n{}\n{}",
+        "{}\n{unit}\n{text}\n{}\n{}\n{}",
         t.clang.display(),
+        prog.headers,
         include_str!("../rt/rf_rt.c"),
         include_str!("check.rs")
     );
@@ -117,7 +134,7 @@ pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String
                 let (unit, stem) = (&unit, stem);
                 s.spawn(move || {
                     let dll = format!("{stem}_{k}.dll");
-                    let mut a = vec!["-w", "-std=c11", "-shared"];
+                    let mut a = vec!["-w", "-std=c11", "-fms-runtime-lib=dll", "-shared"];
                     a.extend(flags);
                     a.extend([unit.as_str(), "rf_rt.o", "-o", dll.as_str()]);
                     t.clang(dir, &a)?;
@@ -163,13 +180,17 @@ fn wrapper(f: &RFn, path: &str, symbol: &str) -> String {
         }
     }
     let call = format!("{path}::{}({})", f.name, args.join(", "));
-    let body = match f.ret {
+    let body = match &f.ret {
+        RT::Vec(_) => format!("keep(Some({call}), k, room)"),
+        RT::Slice(..) | RT::Text => format!("({call}).as_ptr() as u64"),
+        RT::Opt(t) if matches!(**t, RT::Vec(_)) => format!("keep({call}, k, room)"),
+        RT::Opt(_) => format!("({call}).map_or(0, |s| s.as_ptr() as u64)"),
         RT::Unit => format!("{call}; 0"),
         RT::Float(_) => format!("({call}).to_bits() as u64"),
         _ => format!("({call}) as u64"),
     };
     format!(
-        "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}(a: *const u64, l: *const usize, r: *mut u64, m: *mut u8, n: usize) -> usize {{\n    \
+        "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}(a: *const u64, l: *const usize, r: *mut u64, m: *mut u8, n: usize, k: *mut u8, room: usize) -> usize {{\n    \
          let a = |i: usize| *a.add(i);\n    let l = |i: usize| *l.add(i);\n    run(r, m, n, || {{ {body} }})\n}}\n\n"
     )
 }
@@ -177,6 +198,13 @@ fn wrapper(f: &RFn, path: &str, symbol: &str) -> String {
 const GLUE: &str = r#"
 static mut SAID: String = String::new();
 static ONCE: std::sync::Once = std::sync::Once::new();
+
+unsafe fn keep<T>(v: Option<Vec<T>>, k: *mut u8, room: usize) -> u64 {
+    let Some(v) = v else { return 0 };
+    let size = std::mem::size_of_val(v.as_slice());
+    std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, k, size.min(room));
+    size as u64 + 1
+}
 
 unsafe fn run(r: *mut u64, m: *mut u8, n: usize, f: impl FnOnce() -> u64) -> usize {
     ONCE.call_once(|| {
@@ -214,15 +242,16 @@ fn build_rust(
     dir: &Path,
     stem: &str,
     all: &[(String, &RFn, Vec<String>)],
+    globals: &[Var],
     text: &dyn Fn(&HashSet<String>) -> String,
 ) -> Result<(String, BTreeMap<String, Rejected>), String> {
     let mut out_names: HashSet<String> = HashSet::new();
     let mut rejected = BTreeMap::new();
     let (module, harness, dll) = (format!("{stem}_new.rs"), format!("{stem}_harness.rs"), format!("{stem}_new.dll"));
     for _ in 0..12 {
-        let src = text(&out_names);
+        let src = test_heap(&text(&out_names));
         std::fs::write(dir.join(&module), &src).map_err(|e| e.to_string())?;
-        let mut h = format!("{LINT}#[path = \"{module}\"]\nmod new;\n{GLUE}");
+        let mut h = format!("{LINT}#[path = \"{module}\"]\nmod new;\n{GLUE}{}", global_table(globals, &src));
         for (n, f, _) in all.iter().filter(|a| !out_names.contains(&a.0)) {
             h += &wrapper(f, "new", &format!("rf_new_{n}"));
         }
@@ -240,6 +269,8 @@ fn build_rust(
                 "overflow-checks=on",
                 "-C",
                 "debug-assertions=off",
+                "-C",
+                "link-arg=rf_rt.o",
                 "-o",
                 &dll,
                 &harness,
@@ -292,10 +323,53 @@ fn build_rust(
     Err("rustc kept finding new errors".into())
 }
 
+/// The test build gets its memory from our runtime, which notices every mistake with it.
+fn test_heap(src: &str) -> String {
+    let mut heap = translate::HEAP.to_string();
+    for f in ["malloc", "calloc", "realloc", "free"] {
+        heap = heap.replace(&format!("    pub fn {f}("), &format!("    #[link_name = \"rf_{f}\"]\n    pub fn {f}("));
+    }
+    // The formatter may have changed the spacing, but not the lines.
+    let mut out = String::new();
+    let mut inside = false;
+    for l in src.lines() {
+        if l.starts_with("extern \"C\" {") {
+            inside = true;
+            out += &heap;
+        }
+        if !inside {
+            out += l;
+            out.push('\n');
+        }
+        inside &= l != "}";
+    }
+    out
+}
+
+/// Addresses of the global variables, in the order of `globals`; NULL for those the Rust lacks.
+fn global_table(globals: &[Var], src: &str) -> String {
+    let one = |g: &Var| {
+        let n = g.name.to_uppercase();
+        if src.contains(&format!("pub static mut {n}:")) {
+            format!("std::ptr::addr_of_mut!(new::{n}) as *mut u8")
+        } else {
+            "std::ptr::null_mut()".into()
+        }
+    };
+    let list: Vec<String> = globals.iter().map(one).collect();
+    let n = list.len() + 1;
+    format!(
+        "#[no_mangle]\npub unsafe extern \"C\" fn rf_globals() -> *const *mut u8 {{\n    static mut T: [*mut u8; {n}] = [std::ptr::null_mut(); {n}];\n    \
+         T = [{}, std::ptr::null_mut()];\n    std::ptr::addr_of!(T) as *const *mut u8\n}}\n\n",
+        list.join(", ")
+    )
+    .replace("[, ", "[")
+}
+
 fn fn_name(line: &str) -> Option<String> {
     let l = line.strip_prefix("pub ")?;
     let l = l.strip_prefix("unsafe ").unwrap_or(l).strip_prefix("fn ")?;
-    Some(l.split('(').next()?.to_string())
+    Some(l.split(['(', '<']).next()?.to_string())
 }
 
 /// The formatted text of each function in a Rust file.
@@ -383,14 +457,47 @@ pub fn hints(p: &Program, f: &Function) -> (Vec<i128>, Vec<u64>) {
     (v, decimals)
 }
 
-pub fn contract_for(p: &Program, o: &Output, f: &Function) -> Result<Vec<Param>, String> {
+/// How to test one function.
+#[derive(Clone)]
+pub struct Contract {
+    params: Vec<Param>,
+    shapes: Vec<contract::Shape>,
+    ret: Ret,
+    ret_shape: Option<usize>,
+}
+
+pub fn contract_for(p: &Program, o: &Output, f: &Function) -> Result<Contract, String> {
     let words = f.words.clone();
     let ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
     let ids: Vec<DeclId> = f.params.iter().map(|p| p.id).collect();
     if matches!(f.ret, Ty::Struct(_)) {
         return Err("it returns a whole struct by value".into());
     }
-    contract::params(&ps, &ids, o.plans.get(&f.name), &words, &p.structs)
+    let plan = o.plans.get(&f.name);
+    let mut params = contract::params(&ps, &ids, plan, &words, &p.structs)?;
+    // Global variables, also those of the functions it calls.
+    let (mut todo, mut seen, mut used) = (vec![f.name.clone()], HashSet::new(), HashSet::new());
+    while let Some(n) = todo.pop() {
+        let Some(g) = p.functions.iter().find(|g| g.name == n).filter(|_| seen.insert(n.clone())) else { continue };
+        plan::walk_fn(g, &mut |e| {
+            if let Ek::Var(id, _) = &e.k {
+                used.insert(*id);
+            }
+        });
+        todo.extend(translate::callees(g));
+    }
+    let globals: Vec<(usize, &Var)> = p.globals.iter().enumerate().filter(|g| used.contains(&g.1.id)).collect();
+    if let Some(g) = globals.iter().find(|g| p.hidden.contains(&g.1.id)) {
+        return Err(format!("it keeps `{}` between calls, where the tester cannot reach it", g.1.name));
+    }
+    contract::globals(&mut params, &globals, &words, &p.structs)?;
+    let (shapes, ret_shape) = contract::shapes(&mut params, &f.ret, &p.structs)?;
+    let ret = match (&f.ret, plan.and_then(|p| p.ret)) {
+        (Ty::Ptr(_), Some((plan::RetPtr::Text, _))) => Ret::Text,
+        (Ty::Ptr(_), _) => Ret::Pointer,
+        _ => Ret::Number(f.ret.clone()),
+    };
+    Ok(Contract { params, shapes, ret, ret_shape })
 }
 
 /// The numbers written in a piece of new code. A mistake may hide behind a number that
@@ -423,21 +530,15 @@ fn also(j: &mut Job, text: &str) {
     j.hints.extend(more);
 }
 
-fn job(
-    p: &Program,
-    f: &Function,
-    params: Vec<Param>,
-    dlls: &[String; 3],
-    index: usize,
-    new: New,
-    opt: &Options,
-) -> Job {
+fn job(p: &Program, f: &Function, c: Contract, dlls: &[String; 3], index: usize, new: New, opt: &Options) -> Job {
     let (hints, decimals) = hints(p, f);
     Job {
         old: Old::Builds { checked: dlls[0].clone(), plain: dlls[1].clone(), fast: dlls[2].clone(), index },
         new,
-        params,
-        ret: Ret::Number(f.ret.clone()),
+        params: c.params,
+        ret: c.ret,
+        shapes: c.shapes,
+        ret_shape: c.ret_shape,
         hints,
         decimals,
         seed: opt.seed,
@@ -449,6 +550,47 @@ fn job(
     }
 }
 
+fn gives_vec(o: &Output, name: &str) -> bool {
+    let vec = |t: &RT| matches!(t, RT::Vec(_));
+    o.done.iter().find(|d| d.name == name).is_some_and(|d| match &d.rust.ret {
+        RT::Opt(t) => vec(t),
+        t => vec(t),
+    })
+}
+
+/// Translates, and gives a function raw pointers if rustc says that its borrows clash.
+/// Other errors stay: a use after free that the compiler finds is worth showing.
+fn translation(t: &Tools, dir: &Path, stem: &str, prog: &Program) -> Result<Output, String> {
+    runtime(t, dir)?;
+    let mut raw = BTreeMap::new();
+    for _ in 0..4 {
+        let o = translate::translate_with(prog, raw.clone());
+        let before = raw.len();
+        let text = rust_file(t, dir, stem, &o);
+        std::fs::write(dir.join("borrows.rs"), format!("{LINT}{text}")).map_err(|e| e.to_string())?;
+        let args =
+            ["--edition", "2021", "--crate-type", "lib", "--emit", "metadata", "-o", "borrows.rmeta", "borrows.rs"];
+        let Err(log) = t.rustc(dir, &args) else { return Ok(o) };
+        let lines: Vec<&str> = text.lines().collect();
+        for m in log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            let code = m["code"]["code"].as_str().unwrap_or("");
+            if !["E0499", "E0502", "E0503", "E0505", "E0506", "E0594", "E0596", "E0716"].contains(&code) {
+                continue;
+            }
+            let at = m["spans"].as_array().into_iter().flatten().find(|s| s["is_primary"] == true);
+            let at = at.and_then(|s| s["line_start"].as_u64()).unwrap_or(2) as usize - 1;
+            let Some(n) = lines[..at.min(lines.len())].iter().rev().find_map(|l| fn_name(l)) else { continue };
+            let Some(f) = prog.functions.iter().find(|f| translate::safe_name(&f.name) == n) else { continue };
+            let why = "two parts of it use the same memory at once, which safe Rust does not allow";
+            raw.entry(f.name.clone()).or_insert(Refusal { line: f.line, why: why.into() });
+        }
+        if raw.len() == before {
+            return Ok(o);
+        }
+    }
+    Ok(translate::translate_with(prog, raw))
+}
+
 /// Translates (or takes `given` Rust), builds, tests. The main road through the tool.
 pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &Options) -> Result<FileReport, String> {
     let clock = std::time::Instant::now();
@@ -456,7 +598,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
     let dir = opt.out.join(&stem);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dir = std::path::absolute(&dir).map_err(|e| e.to_string())?;
-    let o = translate::translate(prog);
+    let o = translation(t, &dir, &stem, prog)?;
     let ours = rust_file(t, &dir, &stem, &o);
     let shown = given.unwrap_or(&ours);
     let texts = split_rust(shown);
@@ -484,12 +626,18 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
         s
     };
     let (dlls, rust) = std::thread::scope(|s| {
-        let c =
-            s.spawn(
-                || if names.is_empty() { Ok(Default::default()) } else { build_c(t, &dir, &stem, &source, &names) },
-            );
-        let r =
-            if all.is_empty() { Ok((String::new(), BTreeMap::new())) } else { build_rust(t, &dir, &stem, &all, &text) };
+        let c = s.spawn(|| {
+            if names.is_empty() {
+                Ok(Default::default())
+            } else {
+                build_c(t, &dir, &stem, &source, &names, prog)
+            }
+        });
+        let r = if all.is_empty() {
+            Ok((String::new(), BTreeMap::new()))
+        } else {
+            build_rust(t, &dir, &stem, &all, &prog.globals, &text)
+        };
         (c.join().unwrap(), r)
     });
     let (dlls, (dll, rejected)) = (dlls?, rust?);
@@ -528,7 +676,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
         } else if r.new.is_none() {
             stop("refused", "there is no new version of it".into());
         } else {
-            new = New::Rust { dll: dll.clone(), symbol: format!("rf_new_{}", f.name) };
+            new = New::Rust { dll: dll.clone(), symbol: format!("rf_new_{}", f.name), vec: gives_vec(&o, &f.name) };
         }
         match params {
             Err(e) if refused.is_none() && r.reason.is_none() => {
@@ -538,7 +686,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
             Err(_) => {}
             // A refused function is not run; one rustc rejects is, to see what the C does.
             Ok(ps) if refused.is_none() => {
-                r.assumes = contract::explain(&ps);
+                r.assumes = contract::explain(&ps.params);
                 let ix = names.iter().position(|n| n == &f.name).unwrap();
                 let mut j = job(prog, f, ps, &dlls, ix, new, opt);
                 also(&mut j, r.new.as_deref().unwrap_or(""));
@@ -613,7 +761,7 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
     let base = check(t, path, prog, None, opt)?;
     let good: HashSet<&str> =
         base.functions.iter().filter(|f| f.verdict == Verdict::Matches).map(|f| f.name.as_str()).collect();
-    let o = translate::translate(prog);
+    let o = translation(t, &dir, &stem, prog)?;
     let mut all: Vec<(String, String, RFn)> = vec![];
     for d in o.done.iter().filter(|d| good.contains(d.name.as_str())) {
         for (what, f) in crate::rir::mutants(&d.rust) {
@@ -626,7 +774,7 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
         .map(|m| Planted { function: m.0.clone(), mistake: m.1.clone(), result: String::new(), how: String::new() })
         .collect();
     let mut live: Vec<usize> = (0..all.len()).collect();
-    let mut good_src = o.prelude.clone();
+    let mut good_src = test_heap(&o.prelude);
     o.done.iter().filter(|d| good.contains(d.name.as_str())).for_each(|d| good_src += &d.rust.print());
     std::fs::write(dir.join("planted_new.rs"), &good_src).map_err(|e| e.to_string())?;
     loop {
@@ -637,7 +785,8 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
             owner.extend(std::iter::repeat_n(i, s.lines().count()));
             m += &s;
         }
-        let mut h = format!("{LINT}#[path = \"planted_new.rs\"]\nmod new;\n{GLUE}");
+        let table = global_table(&prog.globals, &good_src);
+        let mut h = format!("{LINT}#[path = \"planted_new.rs\"]\nmod new;\n{GLUE}{table}");
         let skip = h.lines().count();
         h += &m;
         for &i in &live {
@@ -655,6 +804,8 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
                 "opt-level=0",
                 "-C",
                 "overflow-checks=on",
+                "-C",
+                "link-arg=rf_rt.o",
                 "-o",
                 "planted.dll",
                 "planted.rs",
@@ -682,14 +833,22 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
     }
     let names: Vec<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
     let source = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let dlls = build_c(t, &dir, &stem, &source, &names)?;
+    let dlls = build_c(t, &dir, &stem, &source, &names, prog)?;
     let dll = slashes(&dir.join("planted.dll"));
     let mut jobs = vec![];
     for &i in &live {
         let f = prog.functions.iter().find(|f| f.name == all[i].0).unwrap();
         let ix = names.iter().position(|n| n == &f.name).unwrap();
         let ps = contract_for(prog, &o, f)?;
-        let mut j = job(prog, f, ps, &dlls, ix, New::Rust { dll: dll.clone(), symbol: format!("rf_m{i}") }, opt);
+        let mut j = job(
+            prog,
+            f,
+            ps,
+            &dlls,
+            ix,
+            New::Rust { dll: dll.clone(), symbol: format!("rf_m{i}"), vec: gives_vec(&o, &f.name) },
+            opt,
+        );
         also(&mut j, &all[i].2.print());
         j.stop_at_first = true;
         j.patience = 400;
@@ -790,10 +949,8 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
     if !names.is_empty() {
         let mut jobs = vec![];
         let mut owners = vec![];
-        let dlls = build_c(t, &dir, &format!("{stem}_recovered"), &file, &names)?;
-        if !dir.join("rf_rt.o").is_file() {
-            runtime(t, &dir)?;
-        }
+        let dlls = build_c(t, &dir, &format!("{stem}_recovered"), &file, &names, &Program::default())?;
+        runtime(t, &dir)?;
         t.clang(&dir, &["-shared", "rf_rt.o", "-o", "rf_rt.dll"])?;
         for f in &prog.functions {
             let (rva, l) = &found[&f.name];
@@ -822,6 +979,8 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
                 },
                 params,
                 ret: Ret::Number(f.ret.clone()),
+                shapes: vec![],
+                ret_shape: None,
                 hints: l.hints.clone(),
                 decimals: vec![],
                 seed: opt.seed,
@@ -891,7 +1050,7 @@ pub fn plant_exe(
     let file = dir.join("planted.c");
     std::fs::write(&file, src).map_err(|e| e.to_string())?;
     let names: Vec<String> = (0..jobs.len()).map(|i| format!("m{i}")).collect();
-    let dlls = build_c(t, &dir, "planted", &file, &names)?;
+    let dlls = build_c(t, &dir, "planted", &file, &names, &Program::default())?;
     let (at, mut jobs): (Vec<usize>, Vec<Job>) = jobs.into_iter().unzip();
     for (i, j) in jobs.iter_mut().enumerate() {
         j.new = New::C { checked: dlls[0].clone(), plain: dlls[1].clone(), index: i };
