@@ -805,6 +805,8 @@ pub fn judge(r: &mut FnReport, o: Outcome) {
 pub struct Planted {
     pub function: String,
     pub mistake: String,
+    /// The changed line, for new Rust.
+    pub line: String,
     /// `caught`, `survived` or `rustc` (it does not compile).
     pub result: String,
     pub how: String,
@@ -828,7 +830,17 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
     // Every mutant lives in its own module next to the correct versions of the other functions.
     let mut out: Vec<Planted> = all
         .iter()
-        .map(|m| Planted { function: m.0.clone(), mistake: m.1.clone(), result: String::new(), how: String::new() })
+        .map(|m| Planted {
+            function: m.0.clone(),
+            mistake: m.1.clone(),
+            line: {
+                let good = o.done.iter().find(|d| d.name == m.0).unwrap().rust.print();
+                let bad = m.2.print();
+                bad.lines().zip(good.lines()).find(|(b, g)| b != g).map(|l| l.0.trim().into()).unwrap_or_default()
+            },
+            result: String::new(),
+            how: String::new(),
+        })
         .collect();
     let mut live: Vec<usize> = (0..all.len()).collect();
     let mut good_src = test_heap(&o.prelude);
@@ -1176,7 +1188,13 @@ pub fn plant_exe(
         }
         let good = crate::emit_c::emit(&l, "f", None, &world).map(|c| c.0).unwrap_or_default();
         for (what, m) in crate::lift::mutants(&l) {
-            let mut p = Planted { function: r.name.clone(), mistake: what, result: String::new(), how: String::new() };
+            let mut p = Planted {
+                function: r.name.clone(),
+                mistake: what,
+                line: String::new(),
+                result: String::new(),
+                how: String::new(),
+            };
             match crate::emit_c::emit(&m, "f", None, &world).map(|c| c.0) {
                 // The same text means the change was tidied away again.
                 Ok(c) if c == good => continue,

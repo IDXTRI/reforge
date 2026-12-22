@@ -73,9 +73,36 @@ The exe side is less strict than the C side. There is one build, no undefined-be
 
 ## The survivors
 
-`reforge plant` makes one small mistake at a time in correct code. These 116 were not caught. Each was read one by one.
+`reforge plant` makes one small mistake at a time in correct code. These 266 were not caught. Each was read one by one.
 
-**Cannot change any answer (78 in Rust, 17 in recovered C)**
+**Missed (2 in Rust)**
+
+Both are in `blake3_hasher_update_base`. They are real mistakes, and the tester should have found them.
+
+| Mistake | When it shows |
+|---|---|
+| `while input_len > 1024` became `> 1025` | exactly 1,025 bytes are left at that point |
+| `if input_len > 0` became `>= 0` | the input ends exactly with a full block of 2,048 or 4,096 bytes, and the hash was at the start of a chunk |
+
+**Cannot change any answer (209 in Rust, 17 in recovered C)**
+
+First the 139 in BLAKE3, by kind:
+
+| Count | Mistake | Why nothing changes |
+|---|---|---|
+| 44 | wrapping became saturating | the values stay far from the limits |
+| 35 | an 8-bit cast | the value is at most 64, or the result is cut to 8 bits anyway |
+| 19 | a starting value of 1, not 0 | it is overwritten before anything reads it |
+| 15 | a slice one element too long | nobody reads that element |
+| 12 | in the check and the loop of `compress_subtree_to_parent_node` | with the portable C there are always exactly 2 values, so the check holds and the loop never runs |
+| 6 | `1024` became `1025`, `>=` became `>`, or `*` became `+`, where chunks are split | both ways of splitting give the same hash |
+| 3 | `>` became `>=` where the smaller of two is taken | picks between equal values |
+| 2 | shift in the other direction | it shifts by 0 |
+| 1 | `subtree_len - 1` became `- 2` | only bits above the lowest ten count |
+| 1 | `out_len / 64` became `* 64` in a test for 0 | the call it guards then has 0 blocks to do |
+| 1 | clears 65 bytes, not 64 | the next byte is already 0 |
+
+The rest, by function:
 
 | Where | Mistake | Why nothing changes |
 |---|---|---|
@@ -93,9 +120,9 @@ The exe side is less strict than the C side. There is one build, no undefined-be
 | `tree_depth`, `edit_distance` (2) | `>` or `<` also takes equal values | picks between equal values |
 | `edit_distance` | a loop starts at 1, not 0 | element 0 is already 0 |
 | `edit_distance` (9) | index read as 8 bits | the code refuses texts above 32 characters |
-| `hash_words`, `load_block_words`, `text_copy`, `rotr32`, `hash_one_portable` | wrapping became saturating | the values stay far from the limits |
-| `hash_one_portable` (3), `load32`, `highest_one` (2), `popcnt` (2) | an 8-bit cast | the result fits in 8 bits, or is cut to them |
-| `load32`, `store32` | shift in the other direction | it shifts by 0 |
+| `hash_words`, `text_copy` | wrapping became saturating | the values stay far from the limits |
+| `clamp_order`, `clamp_stock` (3) | a limit moved onto a value | gives the same answer for that value |
+| `order_total` | `+=` became `-=` for the number of pieces | only tested for zero or not |
 | `text_copy` | the new buffer starts with 1, not 0 | every byte is overwritten |
 | `tree_find` | `<` became `<=` | the equal case has already ended the loop |
 | `day_name` (2), `to_byte` (2) | a limit moved onto a value | that value has already been handled, or gives the same answer |
@@ -109,13 +136,16 @@ The exe side is less strict than the C side. There is one build, no undefined-be
 | `f_1240` in `deeper.exe` | unsigned shift became signed | only the lowest 3 bits are kept |
 | `f_1240` in `deeper.exe` | a loop fills 9 elements, not 8 | the ninth is never read |
 
-**Outside what the test allows (6 in Rust, 3 in recovered C)**
+**Outside what the test allows (23 in Rust, 3 in recovered C)**
 
 | Where | Mistake | When it would matter |
 |---|---|---|
 | `histogram` | wrapping became saturating | more than 4 billion equal bytes |
 | `fibonacci` | wrapping became saturating | `n` above 93; the comment in the C limits it to 90 |
 | `find_first` (2), `scale_points` | index read as 8 bits | buffers above 127 elements; the comment in the C keeps them at 40 or below |
+| `order_total` (4), `stock_find`, `stock_take` (4), `stock_value` (2) | index read as 8 bits | more than 127 shelves; the comment in the C allows 8 |
+| `blake3_hasher_update_base` (4) | wrapping became saturating | after at least 2^54 chunks; the note allows a counter up to 7 |
+| `blake3_hasher_update_base`, `output_root_bytes` | an 8-bit cast | more than 255 chunks or blocks at once |
 | `text_add` | index read as 8 bits | a text buffer above 127 characters |
 | `f_1140` in `deeper.exe` | length widened with the wrong sign | a buffer of 2 GB or more |
 | `f_1000` | length widened with the wrong sign | a buffer of 2 GB or more |
@@ -129,6 +159,7 @@ Planting also found real gaps in the tester while it was being built. All are cl
 
 - buffers were never longer than 255 elements;
 - texts were never longer than about 50 characters;
+- even then most lengths were short, so long inputs in an unusual state were almost never tried;
 - buffers stayed below 756 elements even when a note asked for more, so BLAKE3 was never tried above its first 1,024 bytes;
 - an endless loop on an undefined input could hide a mistake;
 - numbers that appear only in the new code were not tried;

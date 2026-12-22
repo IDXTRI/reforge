@@ -4,15 +4,15 @@ chunk_state_update: self.buf_len:0..64 self.blocks_compressed:0..15 input[input_
 chunk_state_output: self.buf_len:0..64
 output_root_bytes: out[out_len] out_len:0..300
 left_subtree_len: input_len:1025..1000000
-compress_chunks_parallel: input[input_len] input_len:1..1024 out[32]
-compress_parents_parallel: child_chaining_values[num_chaining_values*32] num_chaining_values:2..2 out[64]
+compress_chunks_parallel: input[input_len] input_len:1..10000 out[320]
+compress_parents_parallel: child_chaining_values[num_chaining_values*32] num_chaining_values:2..20 out[320]
 blake3_compress_subtree_wide: input[input_len] input_len:1..4096 out[64]
 compress_subtree_to_parent_node: input[input_len] input_len:1025..4096 out[64]
 blake3_hasher_init_derive_key_raw: context[context_len] context_len:0..200
 blake3_hasher_init_derive_key: context:str
 hasher_merge_cv_stack: self.cv_stack_len:0..54
 hasher_push_cv: self.cv_stack_len:0..54
-blake3_hasher_update_base: input[input_len] input_len:0..3000 self.chunk.buf_len:0..64 self.chunk.blocks_compressed:0..15 self.chunk.chunk_counter:0..7 self.cv_stack_len:0..3
-blake3_hasher_update: input[input_len] input_len:0..3000 self.chunk.buf_len:0..64 self.chunk.blocks_compressed:0..15 self.chunk.chunk_counter:0..7 self.cv_stack_len:0..3
+blake3_hasher_update_base: input[input_len] input_len:0..5000 self.chunk.buf_len:0..64 self.chunk.blocks_compressed:0..15 self.chunk.chunk_counter:0..7 self.cv_stack_len:0..3
+blake3_hasher_update: input[input_len] input_len:0..5000 self.chunk.buf_len:0..64 self.chunk.blocks_compressed:0..15 self.chunk.chunk_counter:0..7 self.cv_stack_len:0..3
 blake3_hasher_finalize: self.chunk.buf_len:0..64 self.cv_stack_len:0..54 out[out_len] out_len:0..200
 blake3_hasher_finalize_seek: self.chunk.buf_len:0..64 self.cv_stack_len:0..54 out[out_len] out_len:0..200

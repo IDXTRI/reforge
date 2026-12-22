@@ -56,10 +56,10 @@ That is 483 of 1,602, or 30%. The most common reason, for 593 of the 1,119 refus
 
 | | Planted | Caught | Survived |
 |---|---|---|---|
-| Wrong Rust | 970 | 886 | 84 |
+| Wrong Rust | 1,534 | 1,300 | 234 |
 | Wrong recovered C | 445 | 413 | 32 |
 
-The 116 survivors were read one by one. None gives a different answer on an input the test can make. An example is `>` in place of `>=` when finding a maximum. [docs/DESIGN.md](docs/DESIGN.md#the-survivors) lists them.
+The 266 survivors were read one by one. **Two are real mistakes that the tester missed.** Both are in BLAKE3, and each shows only at an exact input length. The other 264 give no different answer on an input the test may use. An example is `>` in place of `>=` when finding a maximum. [docs/DESIGN.md](docs/DESIGN.md#the-survivors) explains them.
 
 ## Try it
 

@@ -1067,8 +1067,10 @@ impl Rig {
                 Kind::Num { ty, lo, hi } if self.is_length(i) => {
                     let most = Self::most(*lo, *hi);
                     let v = match r.below(20) {
-                        // A note asks for more than the usual.
-                        3..=5 if most > 300 => r.number(ty, *lo, most, &self.job.hints),
+                        // A note asks for more than the usual. Any length in its range, so that long
+                        // ones are not left to luck, and then those with something special about them.
+                        3..=5 if most > 300 => *lo + r.below((most - *lo + 1) as u64) as i128,
+                        6 if most > 300 => r.number(ty, *lo, most, &self.job.hints),
                         0 if *lo < 0 => r.pick(&[-1, *lo]),
                         1 => r.number(ty, *lo, most, &self.job.hints),
                         // Now and then long enough that an 8-bit index or a small sum gives itself away.

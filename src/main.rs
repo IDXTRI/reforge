@@ -433,6 +433,9 @@ fn plant(t: &Tools, of: &Input, about: &BTreeMap<String, String>, opt: &Options)
     );
     for m in r.iter().filter(|m| m.result == "survived") {
         println!("  survived: {} - {} ({})", m.function, m.mistake, m.how);
+        if !m.line.is_empty() {
+            println!("            {}", m.line);
+        }
     }
     std::fs::write(
         opt.out.join(format!("{}-planted.json", f.file_stem().unwrap().to_string_lossy())),
