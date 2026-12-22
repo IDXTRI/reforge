@@ -48,13 +48,13 @@ pub fn html(files: &[FileReport]) -> String {
 <body>
 <div class="wrap">
 <header class="bar">
-<div class="logo"><svg viewBox="0 0 32 32" fill="none" stroke-linecap="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="9" fill="var(--honey-wash)"/><path d="M9 9l14 14" stroke="var(--honey)" stroke-width="3.6"/><path d="M23 9L9 23" stroke="var(--honey-ink)" stroke-width="3.6"/></svg>REFORGE</div>
+<div class="logo"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4h6v24H7a5 5 0 0 1-5-5V9a5 5 0 0 1 5-5z" fill="var(--t4)"/><path d="M19 4h6a5 5 0 0 1 5 5v14a5 5 0 0 1-5 5h-6z" fill="var(--t2)"/><path d="M16 2.5a4 4 0 0 1 3 6.6 4 4 0 0 1 0 5.2 4 4 0 0 1 0 5.2 4 4 0 0 1 0 5.2 4 4 0 1 1-6 0 4 4 0 0 1 0-5.2 4 4 0 0 1 0-5.2 4 4 0 0 1 0-5.2 4 4 0 0 1 3-6.6z" fill="var(--hot-2)"/></svg>REFORGE</div>
 <button class="pill" type="button">Dark theme</button>
 </header>
 <main>
 <section class="hero">
 <div class="rise"><h1></h1><p class="lead"></p></div>
-<div class="cloth rise" style="--i:1"></div>
+<div class="rack rise" style="--i:1"></div>
 </section>
 <div class="work">
 <nav class="side" aria-label="Functions"><input type="search" placeholder="Find a function" aria-label="Find a function"><div class="list"></div></nav>

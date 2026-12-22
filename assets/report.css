@@ -1,10 +1,12 @@
-/* REFORGE report. The idea is mending: old code and new code are two pieces of cloth, and the
-   seam between them shows whether they hold together. Warm oat ground, cocoa ink, honey accent;
+/* REFORGE report. Old code and new code are two metal plates, and the weld between them shows
+   whether they hold together: a full bead that cools when they match, a few tack welds when nobody
+   could check, a crack that stays hot when they differ. Warm ash ground, iron ink, ember accent;
    sage and brick are only for results. Motion is transform and opacity only, and nothing loops. */
 :root{
   --bg:#F4ECDF;--bg-2:#EDE2D1;--surface:#FFFAF3;--surface-2:#FBF3E8;--ink:#2F2620;--muted:#6F6157;
   --line:#E6D9C7;--line-2:#D9C8B2;--honey:#D4892A;--honey-ink:#94570E;--honey-wash:#F6E2C4;
-  --brick:#B0432B;--brick-wash:#F7DDD3;--sage:#467043;--sage-wash:#DDE8D3;--code:#F1E6D6;
+  --iron:#EAE1D4;--fresh:#F6EEE1;--hot-1:#FFF6D2;--hot-2:#FFC656;--hot-3:#EE8330;
+  --t1:#CFA955;--t2:#AD7740;--t3:#7F6178;--t4:#5F7F95;--brick:#B0432B;--brick-wash:#F7DDD3;--sage:#467043;--sage-wash:#DDE8D3;
   --shadow:0 1px 2px #5a3e2414,0 8px 24px -12px #5a3e2433;--shadow-up:0 2px 4px #5a3e2418,0 16px 34px -14px #5a3e2444;
   --serif:"Fraunces","Iowan Old Style",Georgia,serif;--sans:"Nunito Sans","Segoe UI",system-ui,sans-serif;
   --mono:"JetBrains Mono","Cascadia Mono",Consolas,monospace;
@@ -12,7 +14,8 @@
 :root[data-theme=dark]{
   --bg:#211B17;--bg-2:#1B1613;--surface:#2B241F;--surface-2:#312923;--ink:#F2E8DB;--muted:#BBA996;
   --line:#3B322B;--line-2:#54473D;--honey:#E9A54C;--honey-ink:#F3C27F;--honey-wash:#4A3721;
-  --brick:#EC8467;--brick-wash:#4A2B22;--sage:#9CC48F;--sage-wash:#2F3B2B;--code:#251F1B;
+  --iron:#2A241F;--fresh:#241F1A;--hot-1:#FFF3C6;--hot-2:#FFBE4D;--hot-3:#E9752A;
+  --t1:#DDBB6C;--t2:#BC8650;--t3:#92738B;--t4:#7698AF;--brick:#EC8467;--brick-wash:#4A2B22;--sage:#9CC48F;--sage-wash:#2F3B2B;
   --shadow:0 1px 2px #0004,0 8px 24px -12px #0008;--shadow-up:0 2px 4px #0005,0 16px 34px -14px #000a;color-scheme:dark}
 *{box-sizing:border-box}
 .said code{background:color-mix(in oklab,var(--surface) 60%,transparent);border-radius:6px;padding:1px 5px;font-size:.88em}
@@ -43,21 +46,25 @@ h1,h2,h3{font-family:var(--serif);font-weight:600}
 .rise{animation:rise 560ms var(--out) both;animation-delay:calc(var(--i,0)*70ms)}
 @keyframes rise{from{opacity:0;transform:translateY(10px)}}
 
-/* the sampler: one stitch per function */
-.cloth{background:var(--surface);border-radius:22px;box-shadow:var(--shadow);padding:20px 22px 16px;max-width:560px;
-  background-image:radial-gradient(var(--line) 1px,transparent 1.4px);background-size:9px 9px}
+/* the rack: one bar per function, still warm when the page opens */
+.rack{background:var(--surface);border-radius:20px;box-shadow:var(--shadow);padding:20px 22px 16px;max-width:560px}
 .row{display:grid;grid-template-columns:112px 1fr;gap:12px;align-items:center;min-height:32px}
-.row>span,.key span{background:var(--surface);justify-self:start;max-width:100%;border-radius:6px;padding-inline:3px}
+.row+.row{border-top:1px solid var(--line)}
 .row>span{font:600 12.5px var(--mono);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.st{display:flex;flex-wrap:wrap}
-.st button{width:26px;height:28px;display:grid;place-items:center;border-radius:8px;transition:transform 180ms var(--out),background-color 160ms ease}
-.st button:hover{transform:scale(1.25)}
+.st{display:flex;flex-wrap:wrap;padding-block:3px}
+.bar-i{stroke:var(--tone);stroke-width:2;stroke-linejoin:round;fill:var(--tone)}
+.t-ask .bar-i{fill:none}
+.st button{position:relative;width:28px;height:26px;display:grid;place-items:center;border-radius:8px;transition:transform 180ms var(--out),background-color 160ms ease}
+.st button:hover{transform:translateY(-2px)}
 .st button[aria-current=true]{background:var(--wash)}
-.st svg{width:18px;height:18px;stroke:var(--tone);stroke-width:3.4;stroke-linecap:round;fill:none;animation:sew 420ms var(--out) both;animation-delay:calc(260ms + var(--k)*9ms)}
-@keyframes sew{from{opacity:0;transform:scale(.2) rotate(-30deg)}}
-.key{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:10px;padding-top:12px;border-top:2px dashed var(--line-2);font-size:13px;color:var(--muted)}
+.st svg{width:22px;height:22px}
+.st button::after{content:"";position:absolute;inset:7px 3px;border-radius:5px;background:linear-gradient(var(--hot-1),var(--hot-2) 45%,var(--hot-3));
+  box-shadow:0 0 10px 1px color-mix(in oklab,var(--hot-2) 70%,transparent);opacity:0;transition:opacity 260ms ease;animation:cool 900ms ease-out both;animation-delay:calc(240ms + var(--k)*11ms)}
+.st button:hover::after{opacity:.92;transition-duration:90ms;animation:none}
+@keyframes cool{from{opacity:1}}
+.key{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:10px;padding-top:12px;border-top:1px solid var(--line-2);font-size:13px;color:var(--muted)}
 .key span{display:inline-flex;align-items:center;gap:7px}
-.key svg{width:15px;height:15px;stroke:var(--tone);stroke-width:3.4;stroke-linecap:round;fill:none}
+.key svg{width:20px;height:20px}
 
 .work{display:grid;grid-template-columns:276px minmax(0,1fr);gap:22px;align-items:start;padding-bottom:56px;scroll-margin-top:12px}
 .side{position:sticky;top:14px;max-height:calc(100vh - 28px);display:flex;flex-direction:column;background:var(--surface);border-radius:20px;box-shadow:var(--shadow);padding:14px}
@@ -66,10 +73,10 @@ h1,h2,h3{font-family:var(--serif);font-weight:600}
 .side input:focus{outline:none;border-color:var(--honey)}
 .list{overflow:auto;margin:6px -6px 0;padding-inline:6px;scrollbar-width:thin;overscroll-behavior:contain}
 .gh{font-size:13px;font-weight:800;color:var(--muted);padding:12px 10px 4px;display:flex;justify-content:space-between}
-.it{width:100%;display:grid;grid-template-columns:18px minmax(0,1fr);gap:10px;align-items:center;min-height:40px;padding:6px 10px;border-radius:12px;font:600 13.5px var(--mono);
+.it{width:100%;display:grid;grid-template-columns:20px minmax(0,1fr);gap:10px;align-items:center;min-height:40px;padding:6px 10px;border-radius:12px;font:600 13.5px var(--mono);
   transition:background-color 150ms ease,transform 180ms var(--out)}
 .it span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.it svg{width:15px;height:15px;stroke:var(--tone);stroke-width:3.4;stroke-linecap:round;fill:none}
+.it svg{width:19px;height:19px}
 .it:hover{background:var(--surface-2)}.it:active{transform:scale(.98)}
 .it[aria-current=true]{background:var(--honey-wash)}
 .none{color:var(--muted);text-align:center;padding:24px 8px}
@@ -87,21 +94,35 @@ h1,h2,h3{font-family:var(--serif);font-weight:600}
 .said b{color:var(--tone);font-size:16.5px}
 .said p{margin:2px 0 0;max-width:80ch;overflow-wrap:anywhere}
 
-/* two pieces of cloth and the seam */
-.pair{display:grid;grid-template-columns:minmax(0,1fr) 34px minmax(0,1fr);margin-top:20px}
-.piece{min-width:0;background:var(--code);display:flex;flex-direction:column}
-.piece:first-child{border-radius:16px 0 0 16px}.piece:last-child{border-radius:0 16px 16px 0}
-.piece h3{margin:0;padding:12px 16px 0;font:700 13px var(--sans);color:var(--muted);display:flex;justify-content:space-between;gap:10px}
-.piece h3 i{font-style:normal;color:var(--brick)}
-.piece pre{margin:0;padding:8px 16px 16px;font-size:12.6px;line-height:1.7;overflow:auto;flex:1;tab-size:4;scrollbar-width:thin}
-.piece .say{padding:14px 16px 20px;color:var(--muted);max-width:44ch}
-.seam{position:relative;background:linear-gradient(90deg,var(--code),color-mix(in oklab,var(--code) 88%,var(--ink)) 50%,var(--code));overflow:hidden}
-.seam i{position:absolute;inset:8px 6px;background:var(--tone);mask:var(--stitch) center top/22px 18px repeat-y;-webkit-mask:var(--stitch) center top/22px 18px repeat-y;
-  --stitch:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M2 3l18 12M20 3L2 15' stroke='%23000' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E");
-  clip-path:inset(0);animation:seam 760ms var(--soft) 160ms both}
-.t-ask .seam i{--stitch:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M11 4v7' stroke='%23000' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E")}
-.t-bad .seam i{--stitch:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'%3E%3Cpath d='M1 5l6 4M21 5l-6 4M2 14l4-2M20 14l-4-2' stroke='%23000' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E")}
-@keyframes seam{from{clip-path:inset(0 0 100% 0)}}
+/* two plates and the weld */
+.plates{display:grid;grid-template-columns:minmax(0,1fr) 30px minmax(0,1fr);margin-top:20px}
+.plate{min-width:0;background:var(--iron);display:flex;flex-direction:column}
+.plate:first-child{border-radius:14px 0 0 14px}.plate:last-child{border-radius:0 14px 14px 0;background:var(--fresh)}
+.plate h3{margin:0;padding:12px 16px 0;font:700 13px var(--sans);color:var(--muted);display:flex;justify-content:space-between;gap:10px}
+.plate h3 i{font-style:normal;color:var(--brick)}
+.plate pre{margin:0;padding:8px 16px 16px;font-size:12.6px;line-height:1.7;overflow:auto;flex:1;tab-size:4;scrollbar-width:thin}
+.plate .say{padding:14px 16px 20px;color:var(--muted);max-width:44ch}
+.weld{position:relative;overflow:hidden;background:linear-gradient(90deg,var(--iron) 50%,var(--fresh) 50%)}
+.weld>*{position:absolute;inset:0}
+.run{position:absolute;inset:0;overflow:hidden;animation:down 900ms var(--soft) 120ms both}
+.run>*{position:absolute;inset:0;animation:up 900ms var(--soft) 120ms both}
+.bead,.heat{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 11'%3E%3Cpath d='M6 0Q2.6 5.5 6 11h18q3.4-5.5 0-11z'/%3E%3C/svg%3E");--h:11px;
+  position:absolute;inset:0;mask:var(--m) center top/30px var(--h) repeat-y;-webkit-mask:var(--m) center top/30px var(--h) repeat-y}
+.bead{background:
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 11'%3E%3Cpath d='M5 1q10 9 20 0' fill='none' stroke='%23000' stroke-opacity='.3' stroke-width='1.5'/%3E%3Cpath d='M6 2.9q9 8.2 18 0' fill='none' stroke='%23fff' stroke-opacity='.5' stroke-width='1.2'/%3E%3C/svg%3E") center top/30px 11px repeat-y,
+  linear-gradient(90deg,#0003,transparent 34% 58%,#0003),
+  linear-gradient(var(--t1),var(--t2) 80px,var(--t3) 190px,var(--t4) 330px) top/100% 100%}
+.heat{background:linear-gradient(90deg,var(--hot-3),var(--hot-2) 28%,var(--hot-1) 50%,var(--hot-2) 72%,var(--hot-3));opacity:0;animation:cool 1500ms ease-out 620ms both}
+.t-ask .bead,.t-bad .bead{background:var(--t4)}
+.t-ask .bead,.t-ask .heat{--h:92px;--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 92'%3E%3Crect x='7' y='26' width='16' height='16' rx='8'/%3E%3Crect x='7' y='37' width='16' height='16' rx='8'/%3E%3C/svg%3E")}
+.t-bad .bead,.t-bad .heat{--h:76px;--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 76'%3E%3Cpath d='M5 0h8l-3 12 5 13-6 14 5 12-4 13 3 12H5zM25 0h-8l-3 12 5 13-6 14 5 12-4 13 3 12h8z'/%3E%3C/svg%3E")}
+.t-bad .bead{background:var(--t2)}
+.t-bad .heat{background:linear-gradient(90deg,transparent 18%,var(--hot-3) 38%,var(--hot-2) 50%,var(--hot-3) 62%,transparent 82%);opacity:.95;animation:none}
+.near{inset:auto 0 auto 0!important;top:0!important;height:120px;margin-top:-60px;border-radius:99px;pointer-events:none;opacity:0;mix-blend-mode:screen;
+  background:radial-gradient(closest-side,var(--hot-2),color-mix(in oklab,var(--hot-3) 55%,transparent) 45%,transparent);transition:opacity 420ms ease,transform 180ms var(--out)}
+.weld.on .near{opacity:.85}
+@keyframes down{from{transform:translateY(-100%)}}
+@keyframes up{from{transform:translateY(100%)}}
 .k{color:var(--honey-ink);font-weight:600}.s{color:var(--sage)}.c{color:var(--muted);font-style:italic}.n{color:color-mix(in oklab,var(--brick) 80%,var(--ink))}
 
 .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:18px;margin:22px 0 0}
@@ -112,16 +133,17 @@ h1,h2,h3{font-family:var(--serif);font-weight:600}
 .notes h3{margin:0 0 2px;font-size:19px}
 .notes>p{margin:0 0 10px;color:var(--muted);max-width:75ch}
 .notes ul{list-style:none;margin:0;padding:0}
-.notes li{padding:12px 0;border-top:1.5px dashed var(--line-2);overflow-wrap:anywhere}
+.notes li{padding:12px 0;border-top:1.5px solid var(--line);overflow-wrap:anywhere}
 .notes li b{display:block}
-.notes li code{font-size:12.8px;background:var(--code);border-radius:6px;padding:2px 6px}
+.notes li code{font-size:12.8px;background:var(--iron);border-radius:6px;padding:2px 6px}
 .notes li small{display:block;font-size:13.5px;color:var(--muted);margin-top:4px}
 footer{color:var(--muted);font-size:13.5px;padding-bottom:36px;max-width:80ch}
 
-@media(max-width:1080px){.hero{grid-template-columns:1fr;gap:28px}.cloth{max-width:none}.work{grid-template-columns:minmax(0,1fr)}.side{position:static}.list{max-height:270px}}
-@media(max-width:760px){.wrap{padding-inline:16px}.card{padding:20px 16px}.top h2{font-size:23px}.cloth{padding:16px 14px}.row{grid-template-columns:92px 1fr}
-  .pair{grid-template-columns:minmax(0,1fr)}.piece:first-child{border-radius:16px 16px 0 0}.piece:last-child{border-radius:0 0 16px 16px}
-  .seam{height:30px;background:linear-gradient(var(--code),color-mix(in oklab,var(--code) 88%,var(--ink)) 50%,var(--code))}
-  .seam i{inset:5px 10px;mask-repeat:repeat-x;-webkit-mask-repeat:repeat-x;mask-position:left center;-webkit-mask-position:left center;animation-name:seamx}}
-@keyframes seamx{from{clip-path:inset(0 100% 0 0)}}
+@media(max-width:1080px){.hero{grid-template-columns:1fr;gap:28px}.rack{max-width:none}.work{grid-template-columns:minmax(0,1fr)}.side{position:static}.list{max-height:270px}}
+@media(max-width:760px){.wrap{padding-inline:16px}.card{padding:20px 16px}.top h2{font-size:23px}.rack{padding:16px 14px}.row{grid-template-columns:92px 1fr}
+  .plates{grid-template-columns:minmax(0,1fr)}.plate:first-child{border-radius:14px 14px 0 0}.plate:last-child{border-radius:0 0 14px 14px}
+  .weld{height:30px;background:linear-gradient(var(--iron) 50%,var(--fresh) 50%)}
+  /* the same weld, lying down */
+  .flat{position:absolute;inset:auto;top:0;left:0;width:30px;height:100vw;transform:rotate(-90deg) translateX(-30px);transform-origin:0 0}
+  .near{display:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation:none!important;transition:none!important}}

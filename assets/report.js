@@ -14,11 +14,11 @@ const el = (tag, props = {}, ...kids) => {
 };
 const many = (n, one, more = one + "s") => `${n.toLocaleString("en")} ${n === 1 ? one : more}`;
 const KIND = {
-  matches: { tone: "t-ok", mark: "M4 4l12 12M16 4L4 16", say: "Matches on the tested inputs" },
-  unchecked: { tone: "t-ask", mark: "M5 10h10", say: "Could not be checked" },
-  differs: { tone: "t-bad", mark: "M4 4l4 4M16 4l-4 4M4 16l4-4M16 16l-4-4", say: "Differs" },
+  matches: { tone: "t-ok", mark: "M3 7h14v6H3z", say: "Matches on the tested inputs" },
+  unchecked: { tone: "t-ask", mark: "M3 7h14v6H3z", say: "Could not be checked" },
+  differs: { tone: "t-bad", mark: "M2 7h6.5L6.5 10l2 3H2zM18 7h-5.5l-2 3 2 3H18z", say: "Differs" },
 };
-const icon = (d, label) => {
+const icon = (d) => {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   s.setAttribute("viewBox", "0 0 20 20");
   s.setAttribute("aria-hidden", "true");
@@ -28,7 +28,16 @@ const icon = (d, label) => {
   return s;
 };
 
+// A bar for a result: full, hollow or broken.
+const bar = (d) => {
+  const s = icon(d.mark);
+  s.setAttribute("class", "bar-i");
+  return s;
+};
+
 const all = files.flatMap((f) => f.functions.map((fn) => ({ file: f, fn, kind: KIND[fn.verdict] })));
+// Not a mistake of the old program: an exe does not say where its tables end.
+const OUTSIDE = "reading outside a table of the exe";
 const count = (v) => all.filter((x) => x.fn.verdict === v).length;
 let now = 0;
 
@@ -69,21 +78,23 @@ function header() {
   const lead = $(".lead");
   lead.append("Each function ran in its old and its new version on the same inputs, ", el("b", {}, many(inputs, "comparison")), " in all. ");
   lead.append(bad ? el("b", {}, `${many(bad, "function")} ${bad === 1 ? "gives" : "give"} a different answer. `) : "No difference was found. ");
+  const rust = all.filter((x) => x.file.new_language === "Rust" && x.fn.new), raw = rust.filter((x) => x.fn.is_unsafe).length;
+  if (rust.length) lead.append(`${rust.length - raw} of the ${rust.length} functions written in Rust need no unsafe code. `);
   lead.append(`${count("unchecked")} could not be checked, and each says why. Inputs where the old code itself has no defined meaning were set aside. This is a test, not a proof.`);
 
-  const cloth = $(".cloth");
+  const rack = $(".rack");
   let k = 0;
   for (const f of files) {
     const st = el("div", { class: "st" });
     f.functions.forEach((fn) => {
       const i = k++, d = KIND[fn.verdict];
       st.append(el("button", { class: d.tone, "data-i": i, title: `${fn.name}: ${d.say.toLowerCase()}`, "aria-label": `${fn.name}: ${d.say}`, style: `--k:${i}`,
-        onclick: () => { show(i); $(".work").scrollIntoView(); } }, icon(d.mark)));
+        onclick: () => { show(i); $(".work").scrollIntoView(); } }, bar(d)));
     });
-    cloth.append(el("div", { class: "row" }, el("span", { title: f.title }, f.title), st));
+    rack.append(el("div", { class: "row" }, el("span", { title: f.title }, f.title), st));
   }
-  cloth.append(el("div", { class: "key" }, ...["matches", "unchecked", "differs"].map((v) =>
-    el("span", { class: KIND[v].tone }, icon(KIND[v].mark), KIND[v].say))));
+  rack.append(el("div", { class: "key" }, ...["matches", "unchecked", "differs"].map((v) =>
+    el("span", { class: KIND[v].tone }, bar(KIND[v]), KIND[v].say))));
 }
 
 // ---- the list
@@ -97,7 +108,7 @@ function list(find = "") {
       const i = k++, d = KIND[fn.verdict];
       if (!`${f.title} ${fn.name} ${d.say}`.toLowerCase().includes(find.toLowerCase())) continue;
       rows.push(el("button", { class: `it ${d.tone}`, "data-i": i, "aria-current": i === now, onclick: () => show(i) },
-        icon(d.mark), el("span", {}, fn.name), el("i", { class: "sr" }, d.say)));
+        bar(d), el("span", {}, fn.name), el("i", { class: "sr" }, d.say)));
     }
     if (rows.length) box.append(el("div", { class: "gh" }, f.title), ...rows);
   }
@@ -143,10 +154,12 @@ function show(i, quiet) {
       el("button", { "aria-label": "Next function", onclick: () => move(1) }, icon("M8 4l6 6-6 6")))));
   kids.push(el("div", { class: "said" }, el("b", {}, fn.stage === "rustc" ? "Rust will not accept this" : kind.say), el("p", {}, ...ticks(verdict(x)))));
   const code = (text, lang) => el("pre", { tabindex: "0" }, paint(text, lang));
-  kids.push(el("div", { class: "pair" },
-    el("section", { class: "piece", "aria-label": "Old code" }, el("h3", {}, `Old: ${file.old_language}`), code(fn.old, file.old_language)),
-    el("div", { class: "seam", "aria-hidden": "true" }, el("i")),
-    el("section", { class: "piece", "aria-label": "New code" },
+  kids.push(el("div", { class: "plates" },
+    el("section", { class: "plate", "aria-label": "Old code" }, el("h3", {}, `Old: ${file.old_language}`), code(fn.old, file.old_language)),
+    el("div", { class: "weld", "aria-hidden": "true" },
+      el("div", { class: "flat" }, el("div", { class: "run" }, el("div", {}, el("i", { class: "bead" }), el("i", { class: "heat" })))),
+      el("i", { class: "near" })),
+    el("section", { class: "plate", "aria-label": "New code" },
       el("h3", {}, `New: ${file.new_language}`, fn.is_unsafe ? el("i", {}, "uses unsafe") : null),
       fn.new ? code(fn.new, file.new_language)
         : el("p", { class: "say" }, "Nothing was written. This function is outside the part we support, and a wrong guess would be worse than none."))));
@@ -158,8 +171,9 @@ function show(i, quiet) {
     if (o.leaks) f.push(["Inputs that leak memory", o.leaks.toLocaleString("en")]);
     kids.push(el("dl", { class: "facts" }, ...f.map(([a, b]) => el("div", {}, el("dt", {}, a), el("dd", {}, b)))));
   }
-  if (o && (o.undefined.length || o.leaks)) {
-    const li = o.undefined.map((u) => {
+  const faults = o ? o.undefined.filter((u) => !u.what.startsWith(OUTSIDE)) : [];
+  if (o && (faults.length || o.leaks)) {
+    const li = faults.map((u) => {
       const did = u.stopped && !u.returned ? `The new code stopped safely${u.message ? `: ${u.message}` : ""}.`
         : u.stopped ? `The new code stopped on ${u.stopped} of ${u.stopped + u.returned} and answered the rest.`
         : u.returned ? "The new code gave an answer." : "";
@@ -170,12 +184,29 @@ function show(i, quiet) {
       el("p", {}, "C gives no meaning to these inputs, so there is no right answer to compare with. They were set aside."), el("ul", {}, ...li)));
   }
   const more = [];
+  const past = o && o.undefined.find((u) => u.what.startsWith(OUTSIDE));
+  if (past) more.push(el("li", {}, el("b", {}, "Where its table ends is a guess"),
+    `An exe does not say how long its tables are. ${many(past.count, "input")} read beyond the guessed end; there the new code gave the old answer only when it read the exe's own memory, so they are not counted.`));
+  if (o && o.small) more.push(el("li", {}, el("b", {}, "Only small numbers were tried"), "Whole numbers up to 24, because larger ones take too long."));
   if (fn.is_unsafe) more.push(el("li", {}, el("b", {}, "Why it still uses unsafe"), fn.unsafe_why || "The way it uses pointers does not fit a safe type."));
   if (fn.assumes.length) more.push(el("li", {}, el("b", {}, "What the test assumed"), fn.assumes.join("; ") + "."));
   if (more.length) kids.push(el("section", { class: "notes" }, el("ul", {}, ...more)));
   kids.forEach((k, i) => k.style.setProperty("--i", i));
   card.replaceChildren(...kids);
 }
+// The weld warms up again beside the line you point at.
+let frame = 0;
+$(".card").addEventListener("pointermove", (e) => {
+  if (e.pointerType !== "mouse") return;
+  cancelAnimationFrame(frame);
+  frame = requestAnimationFrame(() => {
+    const weld = $(".weld"), b = $(".plates").getBoundingClientRect();
+    const on = e.clientY > b.top && e.clientY < b.bottom && e.clientX > b.left && e.clientX < b.right;
+    weld.classList.toggle("on", on);
+    if (on) weld.lastChild.style.transform = `translateY(${e.clientY - b.top}px)`;
+  });
+});
+$(".card").addEventListener("pointerleave", () => $(".weld").classList.remove("on"));
 const move = (d) => show((now + d + all.length) % all.length);
 
 header();
