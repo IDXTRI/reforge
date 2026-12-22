@@ -3,7 +3,7 @@
 //! in the code under test cannot take the tool down.
 
 use crate::cast::{IntTy, Ty};
-use crate::contract::{Kind, Leaf, Param, Shape, Size};
+use crate::contract::{bounds, Kind, Leaf, Param, Shape, Size};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1059,6 +1059,16 @@ impl Rig {
         }
     }
 
+    /// A few whole blocks, or one element more or less. The size of a block is a number in the code.
+    fn round(&self, most: i128, r: &mut Rng) -> i128 {
+        let blocks: Vec<i128> = self.job.hints.iter().copied().filter(|h| (most / 100..=most).contains(h)).collect();
+        if blocks.is_empty() {
+            return r.below(most as u64 + 1) as i128;
+        }
+        let block = r.pick(&blocks).max(1);
+        block * (1 + r.below((most / block).min(8) as u64) as i128) + r.pick(&[0, 0, 1, -1])
+    }
+
     fn make(&self, r: &mut Rng) -> Case {
         let ps = &self.job.params;
         let mut c: Case = vec![];
@@ -1070,6 +1080,7 @@ impl Rig {
                         // A note asks for more than the usual. Any length in its range, so that long
                         // ones are not left to luck, and then those with something special about them.
                         3..=5 if most > 300 => *lo + r.below((most - *lo + 1) as u64) as i128,
+                        7..=9 if most > 300 => self.round(most, r),
                         6 if most > 300 => r.number(ty, *lo, most, &self.job.hints),
                         0 if *lo < 0 => r.pick(&[-1, *lo]),
                         1 => r.number(ty, *lo, most, &self.job.hints),
@@ -1128,6 +1139,9 @@ impl Rig {
                 b.copy_from_slice(start);
                 continue;
             }
+            // Fields that a note limits, all at their lowest: a state in which nothing has happened yet.
+            let limited = |l: &Leaf| !l.ty.is_ptr() && !l.ty.is_float() && (l.lo, l.hi) != bounds(&l.ty);
+            let fresh = leaves.iter().any(limited) && r.chance(33);
             let style = r.below(6);
             let same = r.next() as i128;
             for (k, e) in b.chunks_exact_mut(*size).enumerate() {
@@ -1139,6 +1153,7 @@ impl Rig {
                         continue;
                     }
                     let v = match style {
+                        _ if fresh && limited(l) => l.lo,
                         _ if self.is_field_length(i, x) => {
                             let n = if r.chance(4) { -1 } else { r.below(24) as i128 };
                             n.clamp(l.lo, l.hi)

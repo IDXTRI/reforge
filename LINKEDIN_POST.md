@@ -14,7 +14,7 @@ What I measured:
 - 2,400 random C functions translated to Rust: all of them match on the tested inputs
 - 30 random programs compiled to exes at three settings, 16,573 functions: 16,331 recovered and matching, 0 differ, the rest refused or not checkable
 - BLAKE3, a real hash library, its portable C read as one program: 51 of 53 functions match, and the whole hash in Rust gives the published results
-- 1,979 mistakes planted on purpose to test the tester: 1,713 caught. The other 266 were read one by one. Two are real misses, and the rest change no answer on an input the test may use
+- 1,979 mistakes planted on purpose to test the tester: 1,715 caught. The other 264 were read one by one, and none changes an answer on an input the test may use
 
 It is a test, not a proof. On real C projects it still refuses most functions (it translated 30% of stb, BLAKE3 and Lua), and it says why instead of guessing.
 

@@ -186,6 +186,32 @@ fn files_keep_their_own_names() {
     assert!(code != 0 && text.contains("`one`"), "{text}");
 }
 
+/// A mistake that shows only for one exact length, and only when nothing was read before.
+/// Two like it, planted in BLAKE3, once got past the tester. No branch here leads the way.
+#[test]
+fn round_lengths_meet_a_fresh_state() {
+    let d = out("round");
+    let (c, rs) = (d.join("round.c"), d.join("round.rs"));
+    let old = "struct state { unsigned done, used, sum; };\n\
+        /* reforge: data[n] n:0..5000 s.used:0..1023 s.done:0..100000 */\n\
+        int feed(struct state *s, const unsigned char *data, unsigned n)\n{\n    unsigned i;\n    \
+        for (i = 0; i < n; i++) s->sum += data[i];\n    \
+        return (s->done == 0) & (s->used == 0) & (n % 1024 == 0) & (n / 1024 == 2);\n}\n";
+    std::fs::write(&c, old).unwrap();
+    let c = c.to_str().unwrap();
+    let (code, text) = reforge("round", &["translate", c, "-o", rs.to_str().unwrap()]);
+    assert_eq!(code, 0, "{text}");
+    let good = std::fs::read_to_string(&rs).unwrap();
+    assert!(good.contains("n / 1024 == 2"), "{good}");
+    std::fs::write(&rs, good.replace("n / 1024 == 2", "n / 1024 == 9")).unwrap();
+    for seed in ["1", "2", "3"] {
+        let args = ["check", c, "--rust", rs.to_str().unwrap(), "--cases", "8000", "--seed", seed];
+        let (code, text) = reforge("round", &args);
+        assert_eq!(code, 1, "{text}");
+        line(&text, "DIFFERS", "feed");
+    }
+}
+
 /// The tester must see mistakes in every place it reads: new memory, links, globals.
 #[test]
 fn wrong_links_and_globals_are_caught() {

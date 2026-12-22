@@ -73,16 +73,7 @@ The exe side is less strict than the C side. There is one build, no undefined-be
 
 ## The survivors
 
-`reforge plant` makes one small mistake at a time in correct code. These 266 were not caught. Each was read one by one.
-
-**Missed (2 in Rust)**
-
-Both are in `blake3_hasher_update_base`. They are real mistakes, and the tester should have found them.
-
-| Mistake | When it shows |
-|---|---|
-| `while input_len > 1024` became `> 1025` | exactly 1,025 bytes are left at that point |
-| `if input_len > 0` became `>= 0` | the input ends exactly with a full block of 2,048 or 4,096 bytes, and the hash was at the start of a chunk |
+`reforge plant` makes one small mistake at a time in correct code. These 264 were not caught. Each was read one by one.
 
 **Cannot change any answer (209 in Rust, 17 in recovered C)**
 
@@ -159,7 +150,8 @@ Planting also found real gaps in the tester while it was being built. All are cl
 
 - buffers were never longer than 255 elements;
 - texts were never longer than about 50 characters;
-- even then most lengths were short, so long inputs in an unusual state were almost never tried;
+- two mistakes in BLAKE3 that need an exact length, such as 2,048 bytes, and a hash that has only just started. When a note asks for long inputs, whole blocks are now tried on purpose, and fields with a limit often all start at their lowest;
+- before that, most lengths were short, so long inputs in an unusual state were almost never tried;
 - buffers stayed below 756 elements even when a note asked for more, so BLAKE3 was never tried above its first 1,024 bytes;
 - an endless loop on an undefined input could hide a mistake;
 - numbers that appear only in the new code were not tried;

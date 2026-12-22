@@ -92,7 +92,7 @@ fn range(s: &str) -> Option<(i128, i128)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-fn bounds(t: &Ty) -> (i128, i128) {
+pub fn bounds(t: &Ty) -> (i128, i128) {
     match t {
         Ty::Int(i) => (i.min(), i.max()),
         Ty::Float(_) => (-ANY, ANY),
