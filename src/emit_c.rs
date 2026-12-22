@@ -1035,7 +1035,7 @@ impl Types<'_> {
             X::Trunc(w, a) => self.ex(a)?.cast(*w, false),
             X::Ext(false, from, _, a) => {
                 let e = self.ex(a)?;
-                if !e.signed || e.plain {
+                if e.plain || (!e.signed && *from >= 32) {
                     e
                 } else {
                     e.cast(*from, false)
@@ -1121,6 +1121,8 @@ impl Types<'_> {
                     _ => ("^", 7),
                 };
                 let bits = matches!(o, And | Or | Xor);
+                // In a small type, a negative part leaves its sign in the bits above.
+                let clean = if o == And { x.plain || y.plain } else { x.plain && y.plain };
                 let fine = x.is_unsigned(w)
                     || y.is_unsigned(w)
                     || (bits && w <= 32 && x.plain && y.plain)
@@ -1129,7 +1131,7 @@ impl Types<'_> {
                     x = x.force(w);
                 }
                 let signed = x.signed && y.signed;
-                let plain = !signed || (bits && x.plain && y.plain);
+                let plain = (!signed && w >= 32) || (bits && clean);
                 // Spell out what few people remember about & | ^.
                 let side =
                     |e: &E, q: u8| if bits && e.prec < 14 && e.prec != p { format!("({})", e.s) } else { e.at(q) };
@@ -1150,7 +1152,7 @@ impl Types<'_> {
             }
             Shr => {
                 let mut x = self.ex(a)?;
-                if x.signed && !x.plain {
+                if !x.plain && (x.signed || w < 32) {
                     x = x.cast(w, false);
                 }
                 let (sg, pl) = (x.signed, x.plain);
@@ -1158,7 +1160,8 @@ impl Types<'_> {
             }
             Sar => made(format!("{} >> {}", self.signed(a, w)?.at(12), self.count(b)?), 11, true, false),
             Udiv | Urem => {
-                let (mut x, y) = (self.ex(a)?, self.ex(b)?);
+                let whole = |e: E| if w < 32 && !e.plain { e.cast(w, false) } else { e };
+                let (mut x, y) = (whole(self.ex(a)?), whole(self.ex(b)?));
                 if !(x.plain && y.plain) {
                     x = x.force(w);
                 }

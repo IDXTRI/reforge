@@ -47,7 +47,7 @@ impl RE {
         match self {
             RE::Flt(v, _) => v.is_finite(),
             RE::Neg(a) => a.only_decimals(),
-            RE::Bin(_, a, b) => a.only_decimals() && b.only_decimals(),
+            RE::Bin(_, a, b) | RE::If(_, a, b) => a.only_decimals() && b.only_decimals(),
             _ => false,
         }
     }
@@ -56,6 +56,7 @@ impl RE {
             RE::Flt(v, b) => RE::Code(format!("({}_f{b})", RE::Flt(*v, 64).show(true))),
             RE::Neg(a) => RE::Neg(Box::new(a.with_type())),
             RE::Bin(o, a, b) => RE::Bin(*o, Box::new(a.with_type()), b.clone()),
+            RE::If(c, a, b) => RE::If(c.clone(), Box::new(a.with_type()), b.clone()),
             other => other.clone(),
         }
     }
@@ -328,7 +329,7 @@ impl RE {
             RE::Method(r, m, args) => {
                 let r = match &**r {
                     // The same for `(2.0 / 0.1).sqrt()`.
-                    RE::Bin(..) | RE::Neg(_) if r.only_decimals() => r.with_type().at(20, false),
+                    RE::Bin(..) | RE::Neg(_) | RE::If(..) if r.only_decimals() => r.with_type().at(20, false),
                     // `5.pow()` is ambiguous even when 5 can only be an i32.
                     RE::Lit(v, t) if *v < 0 => format!("({v}{})", t.rust()),
                     RE::Lit(v, t) => format!("{v}{}", t.rust()),

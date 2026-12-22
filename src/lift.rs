@@ -1946,7 +1946,8 @@ impl Lifted {
                 *uses.entry(v).or_default() += 1;
             }
         }
-        for v in self.args.iter().flatten() {
+        // An argument is set on entry; so is a register nobody set, to who knows what.
+        for v in self.args.iter().flatten().chain(&self.stray) {
             *defs.entry(*v).or_default() += 1;
         }
         (defs, uses)

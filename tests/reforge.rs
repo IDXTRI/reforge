@@ -210,6 +210,17 @@ fn random_programs_match() {
     assert!(code == 0 && text.contains(" 0 differ"), "{text}");
 }
 
+/// Seeds that once gave a wrong or broken recovery: a sign left above a small number, a doubled
+/// declaration, and a register that only one way through the function had set.
+#[test]
+fn old_mistakes_stay_fixed() {
+    for (seed, level) in [("4", "O2"), ("9", "O1"), ("25", "O1"), ("37", "O2")] {
+        let name = format!("fuzz-{seed}");
+        let (code, text) = reforge(&name, &["fuzz", "200", "--exe", level, "--seed", seed, "--cases", "500"]);
+        assert!(code == 0 && text.contains(" 0 differ"), "{text}");
+    }
+}
+
 #[test]
 fn the_report_is_one_safe_file() {
     let d = out("report");
