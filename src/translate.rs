@@ -241,6 +241,7 @@ fn prelude(p: &Program, used: &HashSet<String>) -> String {
             file: String::new(),
             text: String::new(),
             words: String::new(),
+            longer: vec![],
         };
         let cx = Tr::blank(&dummy, p, &none);
         let value = match &c.init {

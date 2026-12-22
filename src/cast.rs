@@ -250,6 +250,9 @@ pub struct Function {
     pub text: String,
     /// The `reforge:` words in the comment above it.
     pub words: String,
+    /// Parameters whose length is only known from the declaration, as in `int a[16]`. C does not
+    /// hold a caller to it, so `plan::measure` leaves only those here that may be longer.
+    pub longer: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +287,8 @@ pub struct Refused {
 
 #[derive(Debug, Default)]
 pub struct Program {
+    /// What to call it, when it is more than one file.
+    pub title: Option<String>,
     pub structs: Vec<StructDef>,
     pub consts: Vec<Var>,
     /// File-level variables that may change.

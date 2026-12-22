@@ -34,6 +34,10 @@ R2C2 gives stronger answers than we do: it proves, we test.
 | Refuse one function, not the whole file | The rest of the file is still useful |
 | Keep `unsafe` as a visible second choice | Honest, and it can be counted. The alternative is refusing pointer-heavy code |
 | A `switch` case that falls into the next one becomes named blocks, one inside the other | Rust's `match` has no equivalent, and copying code is easy to get wrong. We refused it at first, but real code uses it too often |
+| Several files are read through one generated file that includes them all | clang then checks that they fit together, and calls between them work like calls inside one file |
+| Two files that both define one public function are an error | A linker would not accept them as one program either. Only private names are changed |
+| Copies with changed names, never the files themselves | The old code stays as it was, and the report shows it as written |
+| A size in brackets, such as `out[64]`, is not believed when a number from the caller decides how far the function reaches | C ignores that size, and `blake3_xof_many` in BLAKE3 writes past it on purpose. The tester found this |
 | Lengths in a comment, or in an `.about` file | A comment stays with the code. The file is for C that should not be edited, such as BLAKE3 |
 | Function pointers may be passed on, never called | We would have to guess what is at the other end |
 | Stop at 1.5 seconds per function | Enough for 20,000 inputs on most functions, and the whole sample set takes about 20 seconds |

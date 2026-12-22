@@ -18,18 +18,26 @@ Second round, the same day:
 - [x] Exe to C: calls, recursion, the stack, tables, 16-byte registers
 - [x] A new look for the report
 
+Third round, the same day:
+
+- [x] Several C files read, built and tested as one program
+- [x] All of BLAKE3's portable C, checked against its published hashes
+- [x] Functions that return a whole struct are tested too
+- [x] Notes can ask for longer inputs, such as `n:0..5000`, and can give a `void *` a length
+
 ## Where the numbers come from
 
 Run from the project folder after `cargo build --release`, `reforge build samples/lost.c -o out/lost.exe` and `reforge build samples/deeper.c -o out/deeper.exe`.
 
 | Number | Command |
 |---|---|
-| 92 and 27 sample functions, `unsafe` counts | `reforge report` with the nine C files and two exes shown in the README |
-| 2,400 random C functions | `reforge fuzz 200 --cases 3000 --seed S`, S from 1 to 12 |
+| 136 and 27 sample functions, `unsafe` counts | `reforge report` with the files, folders and exes shown in the README. For one program, name only its folder |
+| BLAKE3's published hashes | The test `a_whole_program_matches` |
+| 2,400 random C functions | `reforge fuzz 200 --seed S`, S from 1 to 12 |
 | 16,573 random exe functions | `reforge fuzz 200 --cases 3000 --exe L --seed S`, L is O1, O2 and Os, S is 1 to 4, 21 to 26 and 31 to 50 |
 | 970 planted, Rust | `reforge plant` on numbers (94, 88 caught), text (124, 118), buffers (179, 162), records (87, 72), decimals (44, 39), linked (88, 79), hard (90, 77), blake3_portable (264, 251) |
 | 445 planted, recovered C | `reforge plant` on `out/lost.exe` (207, 190) and `out/deeper.exe` (238, 223) |
-| 1,622 real functions | `reforge survey` on ten stb headers, each in a `.c` file that switches on its code (c_lexer, divide, dxt, easy_font, hexwave, image, image_write, perlin, rect_pack, truetype); on `blake3.c`, `blake3_portable.c` and `blake3_dispatch.c`; and on `l*.c` of Lua |
+| 1,602 real functions | `reforge survey` on ten stb headers, each in a `.c` file that switches on its code (c_lexer, divide, dxt, easy_font, hexwave, image, image_write, perlin, rect_pack, truetype); with `--together` on `blake3.c`, `blake3_portable.c` and `blake3_dispatch.c`; and on the folder of Lua. File by file, 157 of Lua's 1,060 functions were translated. Together it is 182 |
 
 Random exe functions, by compiler setting:
 
@@ -45,18 +53,17 @@ Earlier runs of some of these seeds did show differences. They were mistakes in 
 
 The number of inputs compared can change a little between runs, because there is a time limit.
 
-Tests: `cargo test --release` runs 20 tests. They passed in 14 seconds.
+Tests: `cargo test --release` runs 27 tests. They passed in 14 seconds.
 
 ## What does not work yet
 
-- C spread over several files
 - Calls through pointers, `goto`, bit-fields, a variable number of arguments
-- Decimals, changing global variables and arrays of pointers in an exe. Of the four functions in the exe made from `samples/blake3/as_exe.c`, two match and two are refused for such reasons
+- Decimals, changing global variables and arrays of pointers in an exe. Of the four functions in the exe made from `samples/blake3_exe.c`, two match and two are refused for such reasons
 - Linux and macOS
 
 ## Ideas for later
 
-1. Read several C files together. Calls into other files are the most common reason for a refusal.
+1. `volatile` data and pointers kept in structs. Most of Lua waits behind functions that use them.
 2. Test some of the translated stb functions, not only count them.
 3. Try exes from other compilers, such as MSVC and GCC.
 4. Decimals in the exe half.

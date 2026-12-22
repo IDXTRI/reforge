@@ -1,5 +1,5 @@
 /* Makes an exe of BLAKE3's portable code, to be recovered without its source. This file is ours. */
-#include "blake3_portable.c"
+#include "blake3/blake3_portable.c"
 
 void *volatile keep[] = {
     (void *)blake3_compress_in_place_portable,

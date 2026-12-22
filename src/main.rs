@@ -11,6 +11,7 @@ mod lift;
 mod plan;
 mod report;
 mod rir;
+mod together;
 mod toolchain;
 mod translate;
 
@@ -32,7 +33,12 @@ REFORGE - renews old C code and tests that the new code behaves the same
   reforge fuzz N [--exe O1]                write N random C functions and check them; with --exe,
                                           compile them to an exe first and recover them from it
 
+A folder counts as one program: all .c files in it are read together.
+
 Options:
+  --together    the .c files given are one program
+  -I DIR        where the C looks for its headers
+  -D NAME=VALUE a macro for the C
   --cases N     inputs per function (default 20000)
   --seconds S   time limit per function (default 1.5)
   --seed N      start of the random numbers (default 1)
@@ -46,6 +52,54 @@ struct Args {
     target: Option<PathBuf>,
     about: Option<PathBuf>,
     exe: Option<String>,
+    together: bool,
+    flags: Vec<String>,
+}
+
+/// clang runs in other folders than this one, so a folder for headers needs its full name.
+fn flag(f: &str) -> Result<String, String> {
+    match f.strip_prefix("-I") {
+        Some(d) => Ok(format!("-I{}", std::path::absolute(d).map_err(|e| e.to_string())?.display())),
+        None => Ok(f.into()),
+    }
+}
+
+/// What is read in one go: a file, or a program of several.
+struct Input {
+    /// The file to read. For a program it is one we write.
+    path: PathBuf,
+    /// The files of a program.
+    parts: Vec<PathBuf>,
+}
+
+fn inputs(a: &Args) -> Result<Vec<Input>, String> {
+    let name = |d: Option<&Path>| {
+        let d = d.and_then(|d| std::path::absolute(d).ok());
+        d.and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())).unwrap_or("program".into())
+    };
+    let whole = |mut name: String, parts: Vec<PathBuf>| {
+        // Never write into a folder that the program itself is in.
+        let theirs = |d: &Path| parts.iter().any(|f| f.parent().is_some_and(|p| together::same(p, d)));
+        while theirs(&a.opt.out.join(&name)) {
+            name += "_program";
+        }
+        Input { path: a.opt.out.join(&name).join(format!("{name}.c")), parts }
+    };
+    if a.together {
+        let mut parts = vec![];
+        for f in &a.files {
+            parts.extend(if f.is_dir() { together::files_in(f, &a.opt.out)? } else { vec![f.clone()] });
+        }
+        return Ok(vec![whole(name(std::path::absolute(&a.files[0]).map_err(|e| e.to_string())?.parent()), parts)]);
+    }
+    let one = |f: &PathBuf| {
+        Ok(if f.is_dir() {
+            whole(name(Some(f)), together::files_in(f, &a.opt.out)?)
+        } else {
+            Input { path: f.clone(), parts: vec![] }
+        })
+    };
+    a.files.iter().map(one).collect()
 }
 
 fn args(v: &[String]) -> Result<Args, String> {
@@ -56,6 +110,8 @@ fn args(v: &[String]) -> Result<Args, String> {
         target: None,
         about: None,
         exe: None,
+        together: false,
+        flags: vec![],
     };
     let mut it = v.iter();
     while let Some(x) = it.next() {
@@ -71,6 +127,9 @@ fn args(v: &[String]) -> Result<Args, String> {
             "--rust" => a.rust = Some(val()?.into()),
             "--exe" => a.exe = Some(val()?.replace("O", "-O")),
             "--about" => a.about = Some(val()?.into()),
+            "--together" => a.together = true,
+            "-I" | "-D" => a.flags.push(flag(&format!("{x}{}", val()?))?),
+            f if f.starts_with("-I") || f.starts_with("-D") => a.flags.push(flag(f)?),
             "-o" => a.target = Some(val()?.into()),
             f if f.starts_with('-') => return Err(format!("unknown option {f}")),
             f => a.files.push(f.into()),
@@ -84,7 +143,12 @@ fn args(v: &[String]) -> Result<Args, String> {
 
 pub fn print_report(r: &FileReport) {
     println!("\n{}  ({:.1} s)", r.title, r.seconds);
+    let mut file = "";
     for f in &r.functions {
+        if f.file != file {
+            file = &f.file;
+            println!(" {file}");
+        }
         let o = f.outcome.clone().unwrap_or_default();
         let tier = if f.is_unsafe { " [unsafe]" } else { "" };
         match f.verdict {
@@ -156,7 +220,7 @@ fn print_totals(all: &[FileReport]) {
 }
 
 /// How much of some C code is within reach, without running any of it.
-fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
+fn survey(t: &Tools, a: &Args, files: &[Input]) -> Result<(), String> {
     let parts: Vec<Result<translate::Output, String>> = {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let out = std::sync::Mutex::new((0..files.len()).map(|_| None).collect::<Vec<_>>());
@@ -165,7 +229,7 @@ fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let Some(f) = files.get(i) else { break };
-                    let r = read_c(t, f, &BTreeMap::new()).map(|p| translate::translate(&p));
+                    let r = notes(a, f).and_then(|n| read_c(t, f, &n)).map(|p| translate::translate(&p));
                     out.lock().unwrap()[i] = Some(r);
                 });
             }
@@ -175,7 +239,13 @@ fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
     let (mut safe, mut raw, mut why) = (0, 0, BTreeMap::<String, u32>::new());
     println!("  translated  refused  file");
     for (f, r) in files.iter().zip(parts) {
-        let name = f.file_name().unwrap_or_default().to_string_lossy();
+        let name = f
+            .path
+            .file_stem()
+            .filter(|_| !f.parts.is_empty())
+            .or(f.path.file_name())
+            .unwrap_or_default()
+            .to_string_lossy();
         match r {
             Err(e) => println!("           -        -  {name}: {}", e.lines().next().unwrap_or("")),
             Ok(o) => {
@@ -206,9 +276,17 @@ fn survey(t: &Tools, files: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads a C file and adds what `--about` says about its functions.
-fn read_c(t: &Tools, f: &Path, about: &BTreeMap<String, String>) -> Result<cast::Program, String> {
-    let mut p = cfront::read(t, f)?;
+/// Reads the C and adds what `--about` says about its functions.
+fn read_c(t: &Tools, f: &Input, about: &BTreeMap<String, String>) -> Result<cast::Program, String> {
+    let mut old = together::Old::new();
+    if !f.parts.is_empty() {
+        std::fs::create_dir_all(f.path.parent().unwrap()).map_err(|e| e.to_string())?;
+        old = together::write(t, &f.parts, &f.path)?;
+    }
+    let mut p = cfront::read(t, &f.path)?;
+    if !f.parts.is_empty() {
+        p.title = f.path.file_stem().map(|s| s.to_string_lossy().into_owned());
+    }
     for f in &mut p.functions {
         if let Some(w) = about.get(&f.name) {
             // Its own words come first; they win over a length written as `a[16]`.
@@ -216,6 +294,10 @@ fn read_c(t: &Tools, f: &Path, about: &BTreeMap<String, String>) -> Result<cast:
         }
     }
     plan::measure(&mut p);
+    if !old.is_empty() {
+        let texts = p.functions.iter_mut().map(|f| &mut f.text);
+        texts.chain(p.refused.iter_mut().map(|r| &mut r.text)).for_each(|t| *t = together::as_written(t, &old));
+    }
     Ok(p)
 }
 
@@ -233,11 +315,14 @@ fn run(v: &[String]) -> Result<bool, String> {
         return Ok(true);
     }
     let a = args(&v[1..])?;
-    let t = Tools::find()?;
+    let mut t = Tools::find()?;
+    t.flags = a.flags.clone();
+    let of_c = ["translate", "check", "survey", "report", "plant"].contains(&cmd.as_str());
+    let all = if of_c { inputs(&a)? } else { vec![] };
     let mut fine = true;
     match cmd.as_str() {
         "translate" => {
-            let p = read_c(&t, &a.files[0], &notes(&a, &a.files[0])?)?;
+            let p = read_c(&t, &all[0], &notes(&a, &all[0])?)?;
             let o = translate::translate(&p);
             std::fs::create_dir_all(&a.opt.out).map_err(|e| e.to_string())?;
             let text = check::rust_file(&t, &a.opt.out, "translated", &o);
@@ -251,23 +336,23 @@ fn run(v: &[String]) -> Result<bool, String> {
         }
         "check" => {
             let given = a.rust.as_ref().map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
-            for f in &a.files {
+            for f in &all {
                 let p = read_c(&t, f, &notes(&a, f)?)?;
-                let r = check::check(&t, f, &p, given.as_deref(), &a.opt)?;
+                let r = check::check(&t, &f.path, &p, given.as_deref(), &a.opt)?;
                 print_report(&r);
                 fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
             }
         }
         "recover" => {
             for f in &a.files {
-                let about = notes(&a, f)?;
+                let about = notes(&a, &Input { path: f.clone(), parts: vec![] })?;
                 let (r, file) = check::recover(&t, f, &about, &a.opt)?;
                 print_report(&r);
                 println!("  recovered C: {}", file.display());
                 fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
             }
         }
-        "survey" => survey(&t, &a.files)?,
+        "survey" => survey(&t, &a, &all)?,
         "build" => {
             let to = a.target.clone().ok_or("build needs -o OUT.exe")?;
             let abs =
@@ -279,25 +364,25 @@ fn run(v: &[String]) -> Result<bool, String> {
             t.exe(Path::new("."), &abs(&a.files[0])?, &abs(&to)?, level)?;
         }
         "report" => {
-            let mut all = vec![];
-            for f in &a.files {
+            let mut done = vec![];
+            for f in &all {
                 let about = notes(&a, f)?;
-                let r = if f.extension().is_some_and(|e| e == "exe") {
-                    check::recover(&t, f, &about, &a.opt)?.0
+                let r = if f.path.extension().is_some_and(|e| e == "exe") {
+                    check::recover(&t, &f.path, &about, &a.opt)?.0
                 } else {
-                    check::check(&t, f, &read_c(&t, f, &about)?, None, &a.opt)?
+                    check::check(&t, &f.path, &read_c(&t, f, &about)?, None, &a.opt)?
                 };
                 print_report(&r);
                 fine &= r.functions.iter().all(|f| f.verdict != Verdict::Differs);
-                all.push(r);
+                done.push(r);
             }
-            print_totals(&all);
+            print_totals(&done);
             let page = a.target.clone().unwrap_or(a.opt.out.join("report.html"));
-            std::fs::write(&page, report::html(&all)).map_err(|e| e.to_string())?;
+            std::fs::write(&page, report::html(&done)).map_err(|e| e.to_string())?;
             println!("  report: {}", page.display());
         }
         "plant" => {
-            for f in &a.files {
+            for f in &all {
                 plant(&t, f, &notes(&a, f)?, &a.opt)?;
             }
         }
@@ -316,19 +401,26 @@ fn run(v: &[String]) -> Result<bool, String> {
 }
 
 /// Lines such as `f_1000: a1[a2]`, telling what the arguments of a function are. They come from
-/// `--about FILE`, or else from a file next to the code: `crc.about` for `crc.c`.
-fn notes(a: &Args, of: &Path) -> Result<BTreeMap<String, String>, String> {
-    let beside = Some(of.with_extension("about")).filter(|p| p.is_file());
-    let text = a.about.clone().or(beside).map(std::fs::read_to_string).transpose().map_err(|e| e.to_string())?;
+/// `--about FILE`, or else from files next to the code: `crc.about` for `crc.c`.
+fn notes(a: &Args, of: &Input) -> Result<BTreeMap<String, String>, String> {
+    let code = if of.parts.is_empty() { std::slice::from_ref(&of.path) } else { &of.parts };
+    let beside = code.iter().map(|f| f.with_extension("about")).filter(|p| p.is_file());
+    let files: Vec<PathBuf> = a.about.clone().map_or_else(|| beside.collect(), |f| vec![f]);
+    let mut text = String::new();
+    for f in files {
+        text += &std::fs::read_to_string(&f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+        text.push('\n');
+    }
     let line = |l: &str| l.split_once(": ").map(|(a, b)| (a.trim().to_string(), b.trim().to_string()));
-    Ok(text.unwrap_or_default().lines().filter_map(line).collect())
+    Ok(text.lines().filter_map(line).collect())
 }
 
-fn plant(t: &Tools, f: &Path, about: &BTreeMap<String, String>, opt: &Options) -> Result<(), String> {
+fn plant(t: &Tools, of: &Input, about: &BTreeMap<String, String>, opt: &Options) -> Result<(), String> {
+    let f = &of.path;
     let r = if f.extension().is_some_and(|e| e == "exe") {
         check::plant_exe(t, f, about, opt)?
     } else {
-        check::plant(t, f, &read_c(t, f, about)?, opt)?
+        check::plant(t, f, &read_c(t, of, about)?, opt)?
     };
     let n = |k: &str| r.iter().filter(|m| m.result == k).count();
     println!(

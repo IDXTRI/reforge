@@ -11,12 +11,12 @@ Behind both is the same tester. It runs the old and the new version on thousands
 
 What I measured:
 
-- 2,400 random C functions translated to Rust: 2,399 match on the tested inputs, 0 differ, 1 could not be checked
+- 2,400 random C functions translated to Rust: all of them match on the tested inputs
 - 30 random programs compiled to exes at three settings, 16,573 functions: 16,331 recovered and matching, 0 differ, the rest refused or not checkable
-- The portable C core of BLAKE3, a real hash library: 17 of 18 functions match
+- BLAKE3, a real hash library, its portable C read as one program: 51 of 53 functions match, and the whole hash in Rust gives the published results
 - 1,415 mistakes planted on purpose to test the tester: 1,299 caught. The other 116 were read one by one, and none changes an answer on an input the test can make
 
-It is a test, not a proof. On real C projects it still refuses most functions (it translated 29% of stb, BLAKE3 and Lua), and it says why instead of guessing.
+It is a test, not a proof. On real C projects it still refuses most functions (it translated 30% of stb, BLAKE3 and Lua), and it says why instead of guessing.
 
 My favourite moment: a planted bug that my own tester missed. It never tried numbers that appear only in the new code. Now it does.
 

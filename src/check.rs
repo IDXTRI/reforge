@@ -72,6 +72,24 @@ fn runtime(t: &Tools, dir: &Path) -> Result<(), String> {
     t.clang(dir, &["-O1", "-w", "-fms-runtime-lib=dll", "-c", "rf_rt.c", "-o", "rf_rt.o"])
 }
 
+/// A function that returns a whole struct, for a caller that can only take a number: the struct
+/// goes to the memory behind one more argument.
+fn give_struct(f: &Function) -> String {
+    let one = |(i, p): (usize, &Var)| match &p.ty {
+        Ty::Ptr(_) => format!("void *a{i}, "),
+        Ty::Float(32) => format!("float a{i}, "),
+        Ty::Float(_) => format!("double a{i}, "),
+        _ => format!("long long a{i}, "),
+    };
+    let params: String = f.params.iter().enumerate().map(one).collect();
+    let args: Vec<String> = (0..f.params.len()).map(|i| format!("a{i}")).collect();
+    let n = &f.name;
+    format!(
+        "static void rf_give_{n}({params}void *to)\n{{\n    __typeof__(&{n}) volatile f = {n}; /* called for real, so that its branches count */\n    __auto_type r = f({});\n    __builtin_memcpy(to, &r, sizeof r);\n}}\n",
+        args.join(", ")
+    )
+}
+
 /// The three builds of one C file. `names` become the entries of the call table.
 pub fn build_c(
     t: &Tools,
@@ -82,13 +100,24 @@ pub fn build_c(
     prog: &Program,
 ) -> Result<[String; 3], String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let table: Vec<String> = names.iter().map(|n| format!("(void *){n}")).collect();
+    let by_value = |p: &Var| matches!(p.ty, Ty::Struct(_));
+    let whole = |f: &&Function| matches!(f.ret, Ty::Struct(_)) && !f.params.iter().any(by_value);
+    let given: Vec<&Function> = prog.functions.iter().filter(whole).filter(|f| names.contains(&f.name)).collect();
+    let entry = |n: &String| match given.iter().any(|f| f.name == *n) {
+        true => format!("(void *)rf_give_{n}"),
+        false => format!("(void *){n}"),
+    };
+    let table: Vec<String> = names.iter().map(entry).collect();
+    let bodies: Vec<String> = names.iter().map(|n| format!("(void *){n}")).collect();
     let unit = format!(
-        "#define malloc rf_malloc\n#define calloc rf_calloc\n#define free rf_free\n#define realloc rf_realloc\n#define _wassert rf_assert\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n\
+        "#define malloc rf_malloc\n#define calloc rf_calloc\n#define free rf_free\n#define realloc rf_realloc\n#define _wassert rf_assert\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n{}\
          __declspec(dllexport) void **rf_table(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n\
+         __declspec(dllexport) void **rf_bodies(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n\
          __declspec(dllexport) void **rf_globals(void)\n{{\n    static void *t[] = {{{} 0}};\n    return t;\n}}\n",
         slashes(source),
+        given.iter().map(|f| give_struct(f)).collect::<String>(),
         table.join(", "),
+        bodies.join(", "),
         prog.globals
             .iter()
             .map(|g| if prog.hidden.contains(&g.id) { "0,".into() } else { format!("(void *)&{},", g.name) })
@@ -97,8 +126,9 @@ pub fn build_c(
     // The same C, runtime and flags give the same builds, so keep them.
     let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
     let key = format!(
-        "{}\n{unit}\n{text}\n{}\n{}\n{}",
+        "{}\n{:?}\n{unit}\n{text}\n{}\n{}\n{}",
         t.clang.display(),
+        t.flags,
         prog.headers,
         include_str!("../rt/rf_rt.c"),
         include_str!("check.rs")
@@ -143,8 +173,12 @@ pub fn build_c(
                         "/nodefaultlib:libcmt",
                         "-Xlinker",
                         "/defaultlib:ucrt",
+                        // A file may call what stands in other files. What does so is refused and never run.
+                        "-Xlinker",
+                        "/force:unresolved",
                     ];
                     a.extend(flags);
+                    a.extend(t.flags.iter().map(|f| f.as_str()));
                     a.extend([unit.as_str(), "rf_rt.o", "-o", dll.as_str()]);
                     t.clang(dir, &a)?;
                     Ok(slashes(&dir.join(&dll)))
@@ -195,6 +229,8 @@ fn wrapper(f: &RFn, path: &str, symbol: &str) -> String {
         RT::Opt(t) if matches!(**t, RT::Vec(_)) => format!("keep({call}, k, room)"),
         RT::Opt(_) => format!("({call}).map_or(0, |s| s.as_ptr() as u64)"),
         RT::Unit => format!("{call}; 0"),
+        // Returned whole: it goes to the memory behind one more argument.
+        t @ RT::Struct(_) => format!("*(a({}) as *mut {}) = {call}; 0", f.params.len(), ty(t)),
         RT::Float(_) => format!("({call}).to_bits() as u64"),
         _ => format!("({call}) as u64"),
     };
@@ -476,14 +512,24 @@ pub struct Contract {
 }
 
 pub fn contract_for(p: &Program, o: &Output, f: &Function) -> Result<Contract, String> {
-    let words = f.words.clone();
-    let ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
+    let mut words = f.words.clone();
+    let mut ps: Vec<(String, Ty)> = f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
     let ids: Vec<DeclId> = f.params.iter().map(|p| p.id).collect();
-    if matches!(f.ret, Ty::Struct(_)) {
-        return Err("it returns a whole struct by value".into());
+    // A whole struct comes back through one more pointer; see `give_struct` and `wrapper`.
+    let whole = matches!(f.ret, Ty::Struct(_));
+    if whole {
+        let mut name = String::from("result");
+        while ps.iter().any(|p| p.0 == name) {
+            name.push('_');
+        }
+        words += &format!(" {name}[1]");
+        ps.push((name, Ty::Ptr(Box::new(f.ret.clone()))));
     }
     let plan = o.plans.get(&f.name);
     let mut params = contract::params(&ps, &ids, plan, &words, &p.structs)?;
+    if whole {
+        params[f.params.len()].output = true;
+    }
     // Global variables, also those of the functions it calls.
     let (mut todo, mut seen, mut used) = (vec![f.name.clone()], HashSet::new(), HashSet::new());
     while let Some(n) = todo.pop() {
@@ -504,6 +550,7 @@ pub fn contract_for(p: &Program, o: &Output, f: &Function) -> Result<Contract, S
     let ret = match (&f.ret, plan.and_then(|p| p.ret)) {
         (Ty::Ptr(_), Some((plan::RetPtr::Text, _))) => Ret::Text,
         (Ty::Ptr(_), _) => Ret::Pointer,
+        (Ty::Struct(_), _) => Ret::Number(Ty::Void),
         _ => Ret::Number(f.ret.clone()),
     };
     Ok(Contract { params, shapes, ret, ret_shape })
@@ -728,7 +775,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
     }
     out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     Ok(FileReport {
-        title: path.file_name().unwrap().to_string_lossy().into(),
+        title: prog.title.clone().unwrap_or(path.file_name().unwrap().to_string_lossy().into()),
         kind: "translate".into(),
         old_language: "C".into(),
         new_language: "Rust".into(),
@@ -785,7 +832,9 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
         .collect();
     let mut live: Vec<usize> = (0..all.len()).collect();
     let mut good_src = test_heap(&o.prelude);
-    o.done.iter().filter(|d| good.contains(d.name.as_str())).for_each(|d| good_src += &d.rust.print());
+    // Also those that could not be tested alone: the others may call them.
+    let broken = |n: &str| base.functions.iter().any(|f| f.name == n && f.stage.as_deref() == Some("rustc"));
+    o.done.iter().filter(|d| !broken(&d.name)).for_each(|d| good_src += &d.rust.print());
     std::fs::write(dir.join("planted_new.rs"), &good_src).map_err(|e| e.to_string())?;
     loop {
         let mut m = String::new();

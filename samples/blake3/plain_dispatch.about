@@ -1,0 +1,1 @@
+blake3_xof_many: out[outblocks*64] outblocks:0..5

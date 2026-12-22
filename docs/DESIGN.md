@@ -11,6 +11,7 @@
 
 | File | Job |
 |---|---|
+| `src/together.rs` | Joins the files of a program, and settles private names that two of them use |
 | `src/cfront.rs` | Reads C through clang's syntax tree. A list of allowed parts; everything else is a refusal for that function |
 | `src/plan.rs` | Decides what each pointer becomes: slice, reference, index, `Vec`, `Option`, or a raw pointer in `unsafe` |
 | `src/translate.rs`, `src/rir.rs` | Writes Rust as a tree, prints it, and makes the planted mistakes |
@@ -40,7 +41,7 @@ If the three disagree, the C itself has no single answer for that input. The inp
 
 **Each function runs in its own process**, so a crash or an endless loop costs one function, not the run.
 
-**What is compared:** the return value, every buffer and struct the function could write to, and whether it stopped.
+**What is compared:** the return value, also when it is a whole struct, every buffer and struct the function could write to, and whether it stopped.
 
 ## C to Rust
 
@@ -128,6 +129,7 @@ Planting also found real gaps in the tester while it was being built. All are cl
 
 - buffers were never longer than 255 elements;
 - texts were never longer than about 50 characters;
+- buffers stayed below 756 elements even when a note asked for more, so BLAKE3 was never tried above its first 1,024 bytes;
 - an endless loop on an undefined input could hide a mistake;
 - numbers that appear only in the new code were not tried;
 - recovered C that read beyond a table's guessed end was set aside without a second look.

@@ -30,25 +30,27 @@ Measured on 22 December 2026 with clang 19.1.5 and Rust 1.98.1 on Windows 11. Th
 | | Functions | Match on the tested inputs | Differ | Could not be checked |
 |---|---|---|---|---|
 | C to Rust, our eight sample files | 74 | 66 | 0 | 8 |
-| C to Rust, the portable C core of [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), unchanged | 18 | 17 | 0 | 1 |
-| C to Rust, random programs | 2,400 | 2,399 | 0 | 1 |
+| C to Rust, a small program of ours in three files | 9 | 9 | 0 | 0 |
+| C to Rust, [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) as one program | 53 | 51 | 0 | 2 |
+| C to Rust, random programs | 2,400 | 2,400 | 0 | 0 |
 | Exe to C, our two sample exes | 27 | 27 | 0 | 0 |
 | Exe to C, random programs at three compiler settings | 16,573 | 16,331 | 0 | 242 |
 
-- **Unsafe Rust:** 15 of the 88 sample functions that were translated still use `unsafe` (178 of 993 lines).
+- **BLAKE3** is a well-known hash function. Its C is unchanged, except that a small file of ours always picks the portable code, where the original asks the processor what it can do. The whole hash works in Rust: it gives the published hashes for an empty input and for `abc`, and the same hash as the C for 102,400 bytes. The two unchecked functions take an array of pointers, which the tester cannot make, but they run inside the others.
+- **Unsafe Rust:** 34 of the 132 sample functions that were translated still use `unsafe` (628 of 1,801 lines). BLAKE3 has 17 of them.
 - **The 8 unchecked samples:** 4 are refused, 3 have memory mistakes that the Rust compiler itself rejects, and 1 is translated but keeps a hidden value the tester cannot reach.
 - **The 242 unchecked random exe functions:** 48 are refused with a reason. The other 194 have no input with a defined answer.
 - The random programs use only C that REFORGE supports, so they test whether its translations are right. They don't show how much real C it can handle. The next table does.
 
-**How much real C can it translate?** We gave it three openly licensed C projects and counted. This only counts translations. These functions were not tested, apart from the BLAKE3 file above.
+**How much real C can it translate?** We gave it three openly licensed C projects and counted. This only counts translations. These functions were not tested, apart from the BLAKE3 code above. The files of BLAKE3 and of Lua were each read together, as one program.
 
 | Project | Functions | To safe Rust | To unsafe Rust | Refused |
 |---|---|---|---|---|
 | stb, ten of its headers | 486 | 105 | 164 | 217 |
-| BLAKE3 1.8.7, three files | 76 | 46 | 6 | 24 |
-| Lua 5.4.9 | 1,060 | 43 | 114 | 903 |
+| BLAKE3 1.8.7, three files | 56 | 26 | 6 | 24 |
+| Lua 5.4.9, 32 files | 1,060 | 49 | 133 | 878 |
 
-That is 478 of 1,622, or 29%. The most common reason, for 544 of the 1,144 refused, is a call to something in another file. REFORGE reads one file at a time.
+That is 483 of 1,602, or 30%. The most common reason, for 593 of the 1,119 refused, is a call to another function that was refused. In BLAKE3 one such function, which asks the processor what it can do, holds back almost all the rest. With our small file in its place, nothing is refused.
 
 **Does the tester notice mistakes?** We planted small ones in correct code and ran it again:
 
@@ -81,10 +83,10 @@ You need Windows, [Rust](https://rustup.rs) and clang. Clang comes with Visual S
    .\target\release\reforge build samples/deeper.c -o out/deeper.exe
    ```
 
-4. Check everything and write the report. This takes about 20 seconds:
+4. Check everything and write the report. This takes about 25 seconds:
 
    ```powershell
-   .\target\release\reforge report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/decimals.c samples/linked.c samples/mistakes.c samples/hard.c samples/blake3/blake3_portable.c out/lost.exe out/deeper.exe
+   .\target\release\reforge report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/decimals.c samples/linked.c samples/mistakes.c samples/hard.c samples/shop samples/blake3 out/lost.exe out/deeper.exe
    ```
 
 5. Open `out/report.html`.
@@ -96,10 +98,14 @@ Other commands:
 | `reforge translate FILE.c` | Prints the Rust, without testing it |
 | `reforge check FILE.c` | Translates and tests |
 | `reforge check FILE.c --rust MINE.rs` | Tests Rust you wrote yourself against the C |
+| `reforge check FOLDER` | Reads every `.c` file in the folder as one program, and tests it |
+| `reforge check --together A.c B.c` | The same, for the files you name |
 | `reforge survey FILE.c` | Counts what it can translate, and what stops the rest |
 | `reforge recover FILE.exe` | Recovers C from an exe and tests it |
 | `reforge plant FILE` | Plants mistakes and counts how many the tester finds |
 | `reforge fuzz N` | Writes N random C functions and checks them. Add `--exe O1` to go through an exe |
+
+`-I FOLDER` and `-D NAME=VALUE` work as they do for a C compiler.
 
 ## Example
 
@@ -116,7 +122,7 @@ C does not say how long a buffer is, so you can write it in a comment above the 
 /* reforge: a[n] s:str x:0..100 */
 ```
 
-If you don't want to touch the C, put the same notes in a file next to it, as in `samples/blake3/blake3_portable.about`.
+If you don't want to touch the C, put the same notes in a file next to it, as in `samples/blake3/blake3.about`.
 
 And from machine code, with the compiler's trick for dividing by 10 undone:
 
@@ -126,6 +132,7 @@ And from machine code, with the compiler's trick for dividing by 10 undone:
 
 **C to Rust**
 
+- One file, or all the files of a program together
 - Whole numbers of every size, and decimals (`float`, `double`)
 - `if`, `for`, `while`, `do`, and `switch`, also when a case falls into the next one
 - Arrays, structs, strings, and pointers used as buffers, references or cursors
@@ -148,7 +155,8 @@ Refused with a message: decimals, global variables that change, calls into Windo
 
 ## Limits
 
-- It is young. On real C it still refuses most functions, and it reads one file at a time.
+- It is young. On real C it still refuses most functions.
+- Files that are read together become one Rust file. If two of them use one private name for different things, the second gets its file's name added, such as `count_stock`.
 - The exe half has been tried only on exes we built ourselves with clang. Exes from other compilers are untested.
 - Windows only for now.
 - Names and comments are not in an exe. They are gone for good, so recovered functions get names such as `f_1110`.

@@ -6,6 +6,8 @@ use std::process::Command;
 pub struct Tools {
     pub clang: PathBuf,
     pub rustc: PathBuf,
+    /// `-I` and `-D`, for reading and building the old C.
+    pub flags: Vec<String>,
 }
 
 fn on_path(exe: &str) -> Option<PathBuf> {
@@ -35,7 +37,7 @@ impl Tools {
                 p.is_file().then_some(p)
             })
             .ok_or("rustc not found: install Rust, or set REFORGE_RUSTC")?;
-        Ok(Tools { clang, rustc })
+        Ok(Tools { clang, rustc, flags: vec![] })
     }
 
     pub fn clang(&self, dir: &Path, args: &[&str]) -> Result<(), String> {

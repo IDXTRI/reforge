@@ -107,6 +107,85 @@ fn blake3_becomes_safe() {
     assert!(line(&text, "unchecked", "blake3_hash_many_portable").contains("nothing says how long"));
 }
 
+/// All of BLAKE3's portable C, five files read as one program. The new code must also give the
+/// hashes that BLAKE3 itself publishes, which says something that does not rest on our own tester.
+#[test]
+fn a_whole_program_matches() {
+    let (code, text) = reforge("whole", &["check", "samples/blake3", "--cases", "2000"]);
+    assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 51, 2), "{text}");
+    let d = out("whole");
+    let main = r#"
+        #![allow(warnings)]
+        #[path = "blake3/blake3.rs"]
+        mod new;
+        fn main() {
+            let long: Vec<u8> = (0..102400).map(|i| (i % 251) as u8).collect();
+            for x in [&b""[..], b"abc", &long] {
+                let (mut x, mut o) = (x.to_vec(), [0u8; 32]);
+                unsafe { new::whole_hash(x.as_mut_ptr(), x.len(), o.as_mut_ptr()) };
+                println!("{}", o.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            }
+        }"#;
+    std::fs::write(d.join("main.rs"), main).unwrap();
+    let r = Command::new("rustc").current_dir(&d).args(["-O", "main.rs", "-o", "main.exe"]).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let said = String::from_utf8(Command::new(d.join("main.exe")).output().unwrap().stdout).unwrap();
+    let want = [
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+        // The bytes 0 to 250 over and over; this one was worked out with the C.
+        "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), want);
+}
+
+/// Three files that share a header, a global and calls, and use some private names twice.
+#[test]
+fn several_files_are_one_program() {
+    let (code, text) = reforge("shop", &["check", "samples/shop", "--cases", "3000"]);
+    assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 9, 0), "{text}");
+    for name in ["clamp_stock", "clamp_order"] {
+        line(&text, "matches", name);
+    }
+    // The same three, named one by one. A file alone lacks what the others hold.
+    let files = ["samples/shop/order.c", "samples/shop/stock.c", "samples/shop/money.c"];
+    let (code, text) = reforge("shop-list", &[&["check", "--together", "--cases", "500"][..], &files].concat());
+    assert_eq!((code, count(&text, "matches")), (0, 9), "{text}");
+    let (code, text) = reforge("shop-alone", &["check", files[0], "--cases", "500"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(line(&text, "unchecked", "order_total").contains("whose source is not in this file"), "{text}");
+}
+
+/// Types, enums and macros that two files use differently, and `-I` with `-D`.
+#[test]
+fn files_keep_their_own_names() {
+    let d = out("names");
+    let (src, inc) = (d.join("src"), d.join("inc"));
+    // From an earlier run of this test.
+    std::fs::remove_dir_all(&src).ok();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&inc).unwrap();
+    std::fs::write(inc.join("both.h"), "#pragma once\nint one(int x);\n").unwrap();
+    let a = "#include \"both.h\"\n#define SIZE 3\nenum { LOW = 1 };\ntypedef struct { int v; } item;\n\
+        static int help(item i) { return i.v + SIZE + LOW; }\nint one(int x) { item i = {x % 100}; return help(i) * BY; }\n";
+    let b = "#include \"both.h\"\n#ifdef SIZE\n#error SIZE leaked\n#endif\nenum { LOW = 5 };\ntypedef unsigned item;\n\
+        static item help(item help) { return help + LOW; }\nint two(int x) { return one(x) + (int)(help(1u) % 7); }\n";
+    std::fs::write(src.join("a.c"), a).unwrap();
+    std::fs::write(src.join("b.c"), b).unwrap();
+    let inc = inc.to_string_lossy().into_owned();
+    let dir = src.to_string_lossy().into_owned();
+    let (code, text) = reforge("names", &["check", &dir, "-I", &inc, "-D", "BY=2", "--cases", "2000"]);
+    assert_eq!(code, 0, "{text}");
+    line(&text, "matches", "one");
+    line(&text, "matches", "two");
+    // The output goes next to the program here, and never into it.
+    assert_eq!(std::fs::read_dir(&src).unwrap().count(), 2);
+    // What cannot be joined is said plainly.
+    std::fs::write(src.join("c.c"), "int one(int x) { return x; }\n").unwrap();
+    let (code, text) = reforge("names", &["check", &dir, "-I", &inc, "-D", "BY=2"]);
+    assert!(code != 0 && text.contains("`one`"), "{text}");
+}
+
 /// The tester must see mistakes in every place it reads: new memory, links, globals.
 #[test]
 fn wrong_links_and_globals_are_caught() {
@@ -189,7 +268,7 @@ fn calls_tables_and_stacks_come_back() {
         assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 14, 0), "{text}");
     }
     // The heart of BLAKE3, from machine code. One function takes an array of pointers, one is ours.
-    let exe = build("samples/blake3/as_exe.c", "blake3", "O1");
+    let exe = build("samples/blake3_exe.c", "blake3", "O1");
     let (code, text) = reforge("deeper", &["recover", &exe, "--cases", "500"]);
     assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 2, 2), "{text}");
 }

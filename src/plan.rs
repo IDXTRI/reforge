@@ -694,6 +694,9 @@ pub fn lends(f: &Function, pl: &FnPlan) -> Option<Vec<Option<Lend>>> {
             if !slice {
                 return Some(Some(Lend::One));
             }
+            if f.longer.contains(&p.name) {
+                return None;
+            }
             let w = words(&p.name);
             if let Some(n) = w.iter().find_map(|w| w.strip_prefix('[')?.strip_suffix(']')) {
                 let n = parse_len(n, &names, &[])?;
@@ -747,6 +750,112 @@ fn apart(args: &[Expr], f: &Function, pl: &FnPlan, caller: &Function) -> bool {
     })
 }
 
+/// Does a number from the caller decide how far the function reaches into `p`? Then the 64 of
+/// `char p[64]` says little: some functions fill as many blocks of 64 as they are told to.
+fn reaches(f: &Function, p: &Var, all: &[Function]) -> bool {
+    // Everything that such a number has a say in.
+    let mut told: HashSet<DeclId> = f.params.iter().filter(|p| p.ty.int().is_some()).map(|p| p.id).collect();
+    let by = |e: &Expr, told: &HashSet<DeclId>| {
+        let mut hit = false;
+        walk_expr(e, &mut |e| hit |= matches!(&e.k, Ek::Var(v, _) if told.contains(v)));
+        hit
+    };
+    // What a loop changes, if its end depends on such a number.
+    let looped = |s: &Stmt, told: &HashSet<DeclId>| -> Vec<DeclId> {
+        let (mut tests, mut changed) = (vec![], vec![]);
+        walk_stmts(s, &mut |s| match &s.k {
+            Sk::If(c, ..) | Sk::While(c, _) | Sk::DoWhile(_, c) | Sk::For { cond: Some(c), .. } => tests.push(c),
+            _ => {}
+        });
+        walk_stmt(s, &mut |e| match &e.k {
+            Ek::IncDec { e: l, .. } | Ek::Assign(l, _) | Ek::OpAssign { l, .. } => {
+                if let Ek::Var(id, _) = &l.k {
+                    changed.push(*id);
+                }
+            }
+            _ => {}
+        });
+        if tests.iter().any(|c| by(c, told)) {
+            changed
+        } else {
+            vec![]
+        }
+    };
+    loop {
+        let before = told.len();
+        for v in locals(f) {
+            if v.init.as_ref().is_some_and(|e| by(e, &told)) {
+                told.insert(v.id);
+            }
+        }
+        walk_fn(f, &mut |e| {
+            if let Ek::Assign(l, r) | Ek::OpAssign { l, r, .. } = &e.k {
+                if let (Ek::Var(id, _), true) = (&l.k, by(r, &told)) {
+                    told.insert(*id);
+                }
+            }
+        });
+        for s in &f.body {
+            walk_stmts(s, &mut |s| {
+                if matches!(s.k, Sk::While(..) | Sk::DoWhile(..) | Sk::For { .. }) {
+                    told.extend(looped(s, &told.clone()));
+                }
+            });
+        }
+        if told.len() == before {
+            break;
+        }
+    }
+    // `p` and the pointers made from it.
+    let mut same = HashSet::from([p.id]);
+    loop {
+        let before = same.len();
+        for v in locals(f).into_iter().filter(|v| v.ty.is_ptr()) {
+            if v.init.as_ref().is_some_and(|e| ptr_owner(e).is_some_and(|o| same.contains(&o))) {
+                same.insert(v.id);
+            }
+        }
+        walk_fn(f, &mut |e| {
+            if let Ek::Assign(l, r) = &e.k {
+                if let (Ek::Var(id, _), true) = (&l.k, l.ty.is_ptr() && ptr_owner(r).is_some_and(|o| same.contains(&o)))
+                {
+                    same.insert(*id);
+                }
+            }
+        });
+        if same.len() == before {
+            break;
+        }
+    }
+    let ours = |e: &Expr| ptr_owner(e).is_some_and(|o| same.contains(&o));
+    let mut hit = same.iter().any(|id| told.contains(id));
+    walk_fn(f, &mut |e| match &e.k {
+        Ek::Index(b, i) => hit |= ours(b) && by(i, &told),
+        Ek::Bin(BinOp::Add | BinOp::Sub, a, b) if e.ty.is_ptr() => {
+            let (a, b) = if a.ty.is_ptr() { (a, b) } else { (b, a) };
+            hit |= ours(a) && by(b, &told);
+        }
+        Ek::Call(name, args) => {
+            let number = |a: &Expr| !a.ty.is_ptr() && by(a, &told);
+            let g = all.iter().find(|g| &g.name == name);
+            for (j, _) in args.iter().enumerate().filter(|(_, a)| a.ty.is_ptr() && ours(a)) {
+                hit |= match g.and_then(|g| Some((g, g.params.get(j)?))) {
+                    // It has a fixed size there too, or a length made of other arguments.
+                    Some((g, q)) => {
+                        let size = g.words.split_whitespace();
+                        let size = size.filter_map(|w| w.strip_prefix(q.name.as_str())?.strip_prefix('[')).next();
+                        let fixed = size.is_some_and(|s| s.trim_end_matches(']').parse::<i128>().is_ok());
+                        g.longer.contains(&q.name) || !fixed && args.iter().any(number)
+                    }
+                    None => args.iter().any(number),
+                };
+            }
+        }
+        _ => {}
+    });
+    hit
+}
+
 /// Finds lengths that the code itself shows: every use is at a fixed place, as in `p[0]` to `p[3]`.
 pub fn measure(p: &mut Program) {
     fn konst(e: &Expr) -> Option<i128> {
@@ -787,6 +896,23 @@ pub fn measure(p: &mut Program) {
             .parse()
             .ok()
     };
+    // `longer` starts empty and grows until nothing changes. A note above the function wins.
+    let declared: Vec<Vec<String>> = p.functions.iter_mut().map(|f| std::mem::take(&mut f.longer)).collect();
+    loop {
+        let mut more = vec![];
+        for (k, f) in p.functions.iter().enumerate() {
+            for v in f.params.iter().filter(|v| declared[k].contains(&v.name) && !f.longer.contains(&v.name)) {
+                let sizes = f.words.split_whitespace().filter_map(|w| w.strip_prefix(v.name.as_str()));
+                if sizes.filter(|w| w.starts_with('[')).count() == 1 && reaches(f, v, &p.functions) {
+                    more.push((k, v.name.clone()));
+                }
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        more.into_iter().for_each(|(k, n)| p.functions[k].longer.push(n));
+    }
     for _ in 0..8 {
         let mut found = vec![];
         for (k, f) in p.functions.iter().enumerate() {

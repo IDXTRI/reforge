@@ -167,6 +167,8 @@ type Give = unsafe extern "C" fn(*mut u8, usize, usize);
 struct Lib {
     call: Call,
     func: *mut c_void,
+    /// Where the function itself starts, if `func` only passes its result on.
+    body: *mut c_void,
     lib: *mut c_void,
     block: Option<Block>,
     give: Option<Give>,
@@ -184,6 +186,7 @@ impl Lib {
             Ok(Lib {
                 call: std::mem::transmute::<*mut c_void, Call>(symbol(rt, "rf_call")?),
                 func,
+                body: func,
                 lib,
                 block: Some(std::mem::transmute::<*mut c_void, Block>(symbol(rt, "rf_block")?)),
                 give: Some(std::mem::transmute::<*mut c_void, Give>(symbol(rt, "rf_give")?)),
@@ -195,14 +198,19 @@ impl Lib {
         let lib = load(path, 0)?;
         unsafe {
             let table: extern "C" fn() -> *const *mut c_void = std::mem::transmute(symbol(lib, "rf_table")?);
-            Lib::new(lib, lib, *table().add(index))
+            let mut l = Lib::new(lib, lib, *table().add(index))?;
+            if let Ok(f) = symbol(lib, "rf_bodies") {
+                let bodies: extern "C" fn() -> *const *mut c_void = std::mem::transmute(f);
+                l.body = *bodies().add(index);
+            }
+            Ok(l)
         }
     }
     fn branches(&self) -> (u32, u32) {
         let Ok(f) = symbol(self.lib, "rf_branches") else { return (0, 0) };
         let f: extern "C" fn(*mut c_void, *mut u32) -> u32 = unsafe { std::mem::transmute(f) };
         let mut hit = 0;
-        (f(self.func, &mut hit), hit)
+        (f(self.body, &mut hit), hit)
     }
     fn fresh(&self) -> bool {
         let Ok(f) = symbol(self.lib, "rf_fresh") else { return false };
@@ -835,6 +843,7 @@ impl Rig {
         let v: Vec<_> = c
             .iter()
             .enumerate()
+            .filter(|(i, _)| !self.job.params[*i].output)
             .map(|(i, a)| {
                 let n = &self.job.params[i].name;
                 match a {
@@ -986,6 +995,10 @@ impl Rng {
 }
 
 impl Rig {
+    /// The longest a buffer gets: 300, or what a note asks for, such as `n:0..5000`.
+    fn most(lo: i128, hi: i128) -> i128 {
+        if (300..=20_000).contains(&hi) { hi } else { hi.min(300) }.max(lo)
+    }
     fn is_length(&self, i: usize) -> bool {
         self.job
             .params
@@ -1052,9 +1065,12 @@ impl Rig {
         for (i, p) in ps.iter().enumerate() {
             c.push(match &p.kind {
                 Kind::Num { ty, lo, hi } if self.is_length(i) => {
+                    let most = Self::most(*lo, *hi);
                     let v = match r.below(20) {
+                        // A note asks for more than the usual.
+                        3..=5 if most > 300 => r.number(ty, *lo, most, &self.job.hints),
                         0 if *lo < 0 => r.pick(&[-1, *lo]),
-                        1 => r.number(ty, *lo, (*hi).min(300), &self.job.hints),
+                        1 => r.number(ty, *lo, most, &self.job.hints),
                         // Now and then long enough that an 8-bit index or a small sum gives itself away.
                         2 if r.chance(40) => 256 + r.below(500) as i128,
                         2..=10 => r.below(7) as i128,
@@ -1190,7 +1206,7 @@ impl Rig {
                     } else {
                         r.number(ty, *lo, *hi, &self.job.hints)
                     };
-                    let hi = if self.is_length(i) { (*hi).min(300) } else { *hi };
+                    let hi = if self.is_length(i) { Self::most(*lo, *hi) } else { *hi };
                     *v = n.clamp(*lo, hi);
                 }
                 (Arg::Buf(Some(b)), Kind::Text { .. }) => {
@@ -1213,7 +1229,7 @@ impl Rig {
                             &mut b[k..k + size],
                             l.at,
                             &l.ty,
-                            if long { v.clamp(l.lo.max(-1), l.hi.min(300)) } else { v },
+                            if long { v.clamp(l.lo.max(-1), Self::most(l.lo.max(-1), l.hi)) } else { v },
                         );
                     }
                 }
@@ -1467,6 +1483,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             checked: Lib {
                 call: dummy,
                 func: std::ptr::null_mut(),
+                body: std::ptr::null_mut(),
                 lib: std::ptr::null_mut(),
                 block: None,
                 give: None,

@@ -35,6 +35,12 @@ const bar = (d) => {
   return s;
 };
 
+// A program of several files is shown file by file.
+const place = (f, fn) => (fn.file ? `${f.title}/${fn.file}` : f.title);
+const groups = files.flatMap((f) => {
+  const names = [...new Set(f.functions.map((fn) => place(f, fn)))];
+  return names.map((title) => ({ title, functions: f.functions.filter((fn) => place(f, fn) === title) }));
+});
 const all = files.flatMap((f) => f.functions.map((fn) => ({ file: f, fn, kind: KIND[fn.verdict] })));
 // Not a mistake of the old program: an exe does not say where its tables end.
 const OUTSIDE = "reading outside a table of the exe";
@@ -102,7 +108,7 @@ function list(find = "") {
   const box = $(".list");
   box.replaceChildren();
   let k = 0;
-  for (const f of files) {
+  for (const f of groups) {
     const rows = [];
     for (const fn of f.functions) {
       const i = k++, d = KIND[fn.verdict];
@@ -146,7 +152,7 @@ function show(i, quiet) {
   const card = $(".card");
   card.className = `card ${kind.tone}`;
   const kids = [];
-  const where = file.kind === "recover" ? `at address ${fn.line.toString(16)} in ${file.title}` : `${file.title}, line ${fn.line}`;
+  const where = file.kind === "recover" ? `at address ${fn.line.toString(16)} in ${file.title}` : `${place(file, fn)}, line ${fn.line}`;
   kids.push(el("div", { class: "top" },
     el("div", {}, el("h2", {}, fn.name), el("p", {}, where)),
     el("div", { class: "step" },

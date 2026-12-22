@@ -68,6 +68,8 @@ pub struct Param {
     pub inner: bool,
     /// Not an argument either, but a global variable: its place in the list.
     pub global: Option<usize>,
+    /// Memory for a struct that the function returns. What it holds before the call means nothing.
+    pub output: bool,
     pub kind: Kind,
 }
 
@@ -185,6 +187,9 @@ pub fn params(
             }
             Ty::Struct(_) => return Err(format!("`{name}` is a whole struct, passed by value")),
             Ty::Ptr(e) => {
+                // With a length, a `void *` leads to that many bytes.
+                let bytes = Box::new(Ty::Int(IntTy::new(8, false)));
+                let e = if **e == Ty::Void && !after("[").is_empty() { &bytes } else { e };
                 let ptr = ids.get(i).and_then(|id| plan?.ptrs.get(id));
                 let null = after(":").contains(&"null") || matches!(ptr, Some(Ptr::Param { nullable: true, .. }));
                 let one_byte = e.int().is_some_and(|i| i.bits == 8);
@@ -205,7 +210,7 @@ pub fn params(
                         return Err(format!("`{name}` is marked as text but is not made of characters"));
                     }
                     let kind = Kind::Text { signed: e.int().unwrap().signed, null };
-                    out.push(Param { name: name.clone(), inner: false, global: None, kind });
+                    out.push(Param { name: name.clone(), inner: false, global: None, output: false, kind });
                     continue;
                 } else if single {
                     Len(vec![(1, vec![])])
@@ -236,7 +241,7 @@ pub fn params(
             }
             _ => return Err(format!("`{name}` has a type the tester cannot make")),
         };
-        out.push(Param { name: name.clone(), inner: false, global: None, kind });
+        out.push(Param { name: name.clone(), inner: false, global: None, output: false, kind });
     }
     // `b.data[b.len]`, `b.name:str`: memory behind a pointer field.
     for i in 0..params.len() {
@@ -263,7 +268,7 @@ pub fn params(
             if let Kind::Buf { leaves, .. } = &mut out[i].kind {
                 leaves[k].to = Some(at);
             }
-            out.push(Param { name, inner: true, global: None, kind });
+            out.push(Param { name, inner: true, global: None, output: false, kind });
         }
     }
     if out.len() > 16 {
@@ -288,7 +293,7 @@ pub fn globals(ps: &mut Vec<Param>, all: &[(usize, &Var)], words: &str, structs:
             (one.lo, one.hi) = (lo, hi);
         }
         let kind = Kind::Buf { len: Len(vec![(1, vec![])]), size, leaves: l, null: false, linked: false };
-        ps.push(Param { name: g.name.clone(), inner: true, global: Some(*i), kind });
+        ps.push(Param { name: g.name.clone(), inner: true, global: Some(*i), output: false, kind });
     }
     if ps.len() > 16 {
         return Err("more than 16 pieces of memory".into());
@@ -335,7 +340,7 @@ pub fn shapes(ps: &mut [Param], ret: &Ty, structs: &[StructDef]) -> Result<(Vec<
 /// The contract in words, for the report.
 pub fn explain(ps: &[Param]) -> Vec<String> {
     let mut v = vec![];
-    for p in ps {
+    for p in ps.iter().filter(|p| !p.output) {
         if let (Some(_), Kind::Buf { leaves, .. }) = (p.global, &p.kind) {
             v.push(match leaves.as_slice() {
                 [l] if l.ty.is_ptr() => format!("the global {} starts as NULL", p.name),

@@ -94,6 +94,7 @@ pub fn read(tools: &Tools, path: &Path) -> Result<Program, String> {
     let src = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
     let out = std::process::Command::new(&tools.clang)
         .args(["-fsyntax-only", "-w", "-Wunsequenced", "-std=c11", "-Xclang", "-ast-dump=json"])
+        .args(&tools.flags)
         .arg(path)
         .output()
         .map_err(|e| format!("cannot run clang: {e}"))?;
@@ -554,7 +555,7 @@ impl Cx {
         let q = text(&d["type"]["qualType"]);
         let ret = self.ty_str(q.split('(').next().unwrap_or(""))?;
         let mut words = crate::contract::comment_above(&self.src.text, line).unwrap_or_default();
-        let mut params = vec![];
+        let (mut params, mut longer) = (vec![], vec![]);
         for p in kids(d).filter(|k| kind(k) == "ParmVarDecl") {
             let v = self.var(p)?;
             if v.name.is_empty() {
@@ -567,11 +568,12 @@ impl Cx {
             let n = size.and_then(|s| s.parse().ok().or_else(|| self.defines.get(s).copied()));
             if let (Some(n), true, false) = (n, v.ty.is_ptr(), words.contains(&format!("{}[", v.name))) {
                 words += &format!(" {}[{n}]", v.name);
+                longer.push(v.name.clone());
             }
             params.push(v);
         }
         let body = self.block(body)?;
-        Ok(Function { name, ret, params, body, line, file: self.src.name.clone(), text: text_, words })
+        Ok(Function { name, ret, params, body, line, file: self.src.name.clone(), text: text_, words, longer })
     }
 
     fn var(&mut self, d: &Value) -> R<Var> {
