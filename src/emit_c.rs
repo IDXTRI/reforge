@@ -3,6 +3,7 @@
 //! because that is what the processor does and C defines it fully.
 
 use crate::lift::*;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 type R<T> = Result<T, String>;
@@ -17,6 +18,9 @@ enum S {
     Break,
     Continue,
     Ret(Option<X>),
+    /// For jumps that no loop or `if` describes.
+    Label(usize),
+    Goto(usize),
 }
 
 // ---------------------------------------------------------------- structure
@@ -28,6 +32,8 @@ struct Shape<'a> {
     idom: Vec<usize>,
     loops: HashMap<usize, HashSet<usize>>,
     joins: Vec<bool>,
+    /// Blocks that some `goto` leads to.
+    targets: RefCell<BTreeSet<usize>>,
 }
 
 impl<'a> Shape<'a> {
@@ -100,7 +106,9 @@ impl<'a> Shape<'a> {
                     continue;
                 }
                 if !dominates(i, p) {
-                    return Err("a loop with two ways in".into());
+                    // A loop with two ways in: the way back becomes a `goto`.
+                    forward += 2;
+                    continue;
                 }
                 let body = loops.entry(i).or_insert_with(|| HashSet::from([i]));
                 let mut todo = vec![p];
@@ -112,7 +120,20 @@ impl<'a> Shape<'a> {
             }
             joins[i] = forward > 1;
         }
-        Ok(Shape { f, order, idom, loops, joins })
+        Ok(Shape { f, order, idom, loops, joins, targets: Default::default() })
+    }
+
+    fn whole(&self) -> R<Vec<S>> {
+        let mut v = self.tree(0, None, &mut vec![], false)?;
+        // A block that only a `goto` reaches has no place of its own yet.
+        loop {
+            let mut placed = HashSet::new();
+            labels(&v, &mut placed);
+            let Some(b) = self.targets.borrow().iter().copied().find(|b| !placed.contains(b)) else { break };
+            v.extend(self.tree(b, None, &mut vec![], false)?);
+        }
+        let targets = self.targets.borrow();
+        Ok(tidy(only(v, &targets)))
     }
 
     /// The code from block `x` on. `follow` is what runs next anyway; `around` holds the
@@ -124,7 +145,17 @@ impl<'a> Shape<'a> {
         around: &mut Vec<(usize, Option<usize>)>,
         inside: bool,
     ) -> R<Vec<S>> {
-        if let (Some(body), false) = (self.loops.get(&x), inside) {
+        if !inside {
+            let mut v = vec![S::Label(x)];
+            v.extend(self.place(x, follow, around)?);
+            return Ok(v);
+        }
+        self.block(x, follow, around)
+    }
+
+    /// Block `x` where it belongs, with the loop that starts there.
+    fn place(&self, x: usize, follow: Option<usize>, around: &mut Vec<(usize, Option<usize>)>) -> R<Vec<S>> {
+        if let Some(body) = self.loops.get(&x) {
             let mut exits: Vec<usize> = (0..self.idom.len())
                 .filter(|b| self.order[*b] != usize::MAX && !body.contains(b) && body.contains(&self.idom[*b]))
                 .collect();
@@ -141,6 +172,10 @@ impl<'a> Shape<'a> {
             }
             return Ok(v);
         }
+        self.block(x, follow, around)
+    }
+
+    fn block(&self, x: usize, follow: Option<usize>, around: &mut Vec<(usize, Option<usize>)>) -> R<Vec<S>> {
         let here = around.last().copied();
         let same_loop = |b: usize| match here {
             Some((h, _)) => self.loops[&h].contains(&b),
@@ -196,8 +231,34 @@ impl<'a> Shape<'a> {
             v.push(S::Ret(r.clone()));
             return Ok(v);
         }
-        Err("jumps that do not fit into loops and ifs".into())
+        self.targets.borrow_mut().insert(to);
+        Ok(vec![S::Goto(to)])
     }
+}
+
+fn labels(v: &[S], out: &mut HashSet<usize>) {
+    for s in v {
+        match s {
+            S::Label(n) => drop(out.insert(*n)),
+            S::If(_, a, b) => {
+                labels(a, out);
+                labels(b, out);
+            }
+            S::Loop(b) => labels(b, out),
+            _ => {}
+        }
+    }
+}
+
+/// Drops the labels nobody jumps to.
+fn only(v: Vec<S>, keep: &BTreeSet<usize>) -> Vec<S> {
+    let one = |s| match s {
+        S::Label(n) if !keep.contains(&n) => None,
+        S::If(c, a, b) => Some(S::If(c, only(a, keep), only(b, keep))),
+        S::Loop(b) => Some(S::Loop(only(b, keep))),
+        s => Some(s),
+    };
+    v.into_iter().filter_map(one).collect()
 }
 
 fn not(x: X) -> X {
@@ -219,11 +280,11 @@ fn tidy(v: Vec<S>) -> Vec<S> {
                     (true, true) => {}
                     (true, false) => out.push(S::If(not(c), b, a)),
                     // `if (c) return x; rest` needs no `else`.
-                    (false, false) if matches!(a.last(), Some(S::Ret(_) | S::Break | S::Continue)) => {
+                    (false, false) if matches!(a.last(), Some(S::Ret(_) | S::Break | S::Continue | S::Goto(_))) => {
                         out.push(S::If(c, a, vec![]));
                         out.extend(b);
                     }
-                    (false, false) if matches!(b.last(), Some(S::Ret(_) | S::Break | S::Continue)) => {
+                    (false, false) if matches!(b.last(), Some(S::Ret(_) | S::Break | S::Continue | S::Goto(_))) => {
                         out.push(S::If(not(c), b, vec![]));
                         out.extend(a);
                     }
@@ -842,7 +903,10 @@ impl Types<'_> {
                     r
                 }
             }
-            MulHi => return Err("the high half of a 64-bit product".into()),
+            MulHi => {
+                let (x, y) = (self.ex(a)?.force(64), self.ex(b)?.force(64));
+                made(format!("(uint64_t)((unsigned __int128){} * {} >> 64)", x.at(14), y.at(14)), 14, false, false)
+            }
             Shl => {
                 let x = self.ex(a)?.force(w);
                 self.small(made(format!("{} << {}", x.at(12), self.count(b)?), 11, false, true), w)
@@ -979,6 +1043,8 @@ impl Print<'_> {
                     self.body(b, d + 1)?;
                     self.line(d, &format!("}} while ({c});"));
                 }
+                S::Label(n) => self.line(d.saturating_sub(1), &format!("L{n}:;")),
+                S::Goto(n) => self.line(d, &format!("goto L{n};")),
                 S::Break => self.line(d, "break;"),
                 S::Continue => self.line(d, "continue;"),
                 S::Ret(None) => self.line(d, "return;"),
@@ -1145,7 +1211,7 @@ fn tables(t: &Types) -> R<String> {
 
 fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bool) -> R<(String, Sig)> {
     let shape = Shape::new(f)?;
-    let body = tidy(shape.tree(0, None, &mut vec![], false)?);
+    let body = shape.whole()?;
     let mut t = Types::new(f, world, bytes)?;
     let mut used = HashSet::new();
     t.all(&mut |x| used.extend(vars(x)));

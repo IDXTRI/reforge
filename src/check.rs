@@ -992,10 +992,19 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
     out.sort_by_key(|r| r.line);
     let file = dir.join(format!("{stem}_recovered.c"));
     std::fs::write(&file, &text).map_err(|e| e.to_string())?;
-    let prog = crate::cfront::read(t, &file)?;
+    // Only the first lines matter from here on: what goes in, what comes out, what is assumed.
+    let mut outline = String::from("#include <stdint.h>\n");
+    for r in &out {
+        let Some((head, _)) = r.new.as_ref().and_then(|c| c.split_once("\n{\n")) else { continue };
+        let void = found[&r.name].1.ret.is_none();
+        outline += &format!("{head}\n{{\n{}}}\n", if void { "" } else { "    return 0;\n" });
+    }
+    let first = dir.join("outline.c");
+    std::fs::write(&first, outline).map_err(|e| e.to_string())?;
+    let prog = crate::cfront::read(t, &first)?;
     let names: Vec<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
     if let Some(r) = prog.refused.first() {
-        return Err(format!("the recovered C is outside our own C subset: {} ({})", r.name, r.refusal.why));
+        return Err(format!("cannot read the first line of the recovered {}: {}", r.name, r.refusal.why));
     }
     let mut ran = vec![];
     if !names.is_empty() {
