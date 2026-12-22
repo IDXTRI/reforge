@@ -41,6 +41,26 @@ impl RT {
     }
 }
 
+impl RE {
+    /// Nothing but decimal constants, which leaves open whether they are f32 or f64.
+    fn only_decimals(&self) -> bool {
+        match self {
+            RE::Flt(v, _) => v.is_finite(),
+            RE::Neg(a) => a.only_decimals(),
+            RE::Bin(_, a, b) => a.only_decimals() && b.only_decimals(),
+            _ => false,
+        }
+    }
+    fn with_type(&self) -> RE {
+        match self {
+            RE::Flt(v, b) => RE::Code(format!("({}_f{b})", RE::Flt(*v, 64).show(true))),
+            RE::Neg(a) => RE::Neg(Box::new(a.with_type())),
+            RE::Bin(o, a, b) => RE::Bin(*o, Box::new(a.with_type()), b.clone()),
+            other => other.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RE {
     Lit(i128, IntTy),
@@ -307,6 +327,8 @@ impl RE {
             }
             RE::Method(r, m, args) => {
                 let r = match &**r {
+                    // The same for `(2.0 / 0.1).sqrt()`.
+                    RE::Bin(..) | RE::Neg(_) if r.only_decimals() => r.with_type().at(20, false),
                     // `5.pow()` is ambiguous even when 5 can only be an i32.
                     RE::Lit(v, t) if *v < 0 => format!("({v}{})", t.rust()),
                     RE::Lit(v, t) => format!("{v}{}", t.rust()),

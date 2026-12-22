@@ -23,6 +23,22 @@ enum S {
     Goto(usize),
 }
 
+/// Variables set more than once directly in the same list of statements.
+fn set_twice(list: &[S], out: &mut HashSet<Var>) {
+    let mut seen = HashSet::new();
+    for s in list {
+        match s {
+            S::Code(c) => out.extend(c.iter().filter_map(|s| s.target()).filter(|v| !seen.insert(*v))),
+            S::If(_, a, b) => {
+                set_twice(a, out);
+                set_twice(b, out);
+            }
+            S::Loop(a) | S::While(_, a) | S::DoWhile(a, _) => set_twice(a, out),
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------- structure
 
 struct Shape<'a> {
@@ -1519,12 +1535,16 @@ fn emit_as(f: &Lifted, name: &str, words: Option<&str>, world: &World, bytes: bo
         }
     }
     let in_loop = |b: usize| shape.loops.values().any(|l| l.contains(&b));
+    // A block can be written out twice, after a `goto`; twice in one place needs one declaration.
+    let mut twice = HashSet::new();
+    set_twice(&body, &mut twice);
     let mut local = HashSet::new();
     let mut top = vec![];
     for v in order.iter().filter(|v| !args.contains(v)) {
         let first = sets[v][0];
         let once = sets[v].len() == 1;
         let cond_uses = matches!(&f.blocks[first].end, End::Branch(x, ..) if vars(x).contains(v)) && in_loop(first);
+        let once = once && !twice.contains(v);
         let near = once && place[v].len() == 1 && !cond_uses;
         let at_start = once && first == 0 && !in_loop(0);
         if near || at_start {

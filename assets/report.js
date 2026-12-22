@@ -122,7 +122,7 @@ function verdict(x) {
     return `The ${file.old_language} and the ${file.new_language} gave the same answer on ${many(o.agreed, "input")}` +
       (o.branches ? `, reaching ${o.branches_hit} of ${o.branches} branches.` : ".");
   if (fn.verdict === "differs")
-    return `On ${o.differs.input}: the old code gives ${o.differs.old}; the new code gives ${o.differs.new}.`;
+    return `On ${o.differs.input}. Old: ${o.differs.old}. New: ${o.differs.new}.`;
   if (fn.stage === "rustc")
     return `This C has a memory mistake that the Rust compiler stops before the program can run. ${fn.reason.replace(/^rustc rejects it: /, "It says: ")}`;
   const r = fn.reason || "";

@@ -618,6 +618,13 @@ impl Lift<'_> {
             }
             return Ok(true);
         }
+        if m == M::Pextrw && gpr(0) {
+            let n = i.immediate(2) as usize & 7;
+            let two = lane(&self.halves(i, 1)?, n / 2);
+            let one = X::Trunc(16, b(bin(Op::Shr, 32, two, k(16 * (n as u64 & 1), 32))));
+            self.put(i, 32, X::Ext(false, 16, 32, b(one)))?;
+            return Ok(true);
+        }
         let moves = matches!(
             m,
             M::Movups
@@ -1151,14 +1158,15 @@ impl Lift<'_> {
                 self.set(2, 64, bin(Op::Sar, 64, X::V(RAX), k(63, 32)));
                 self.high = High::Sign(64);
             }
-            M::Mul if w == 8 => {
+            M::Mul | M::Imul if w == 8 => {
                 let y = self.get(i, 0, 8)?;
-                let up = |x: X| X::Ext(false, 8, 16, b(x));
+                let up = |x: X| X::Ext(m == M::Imul, 8, 16, b(x));
                 let p = bin(Op::Mul, 16, up(X::Trunc(8, b(X::V(RAX)))), up(y));
                 self.flags = Flags::None;
                 self.set(RAX, 16, p);
             }
-            M::Mul => {
+            M::Mul | M::Imul => {
+                let signed = m == M::Imul;
                 let y = self.get(i, 0, w)?;
                 let x = if w == 64 { X::V(RAX) } else { X::Trunc(w, b(X::V(RAX))) };
                 self.flags = Flags::None;
@@ -1166,9 +1174,17 @@ impl Lift<'_> {
                     self.keep(T0, x, 64);
                     self.keep(T1, y, 64);
                     self.set(RAX, 64, bin(Op::Mul, 64, X::V(T0), X::V(T1)));
-                    self.set(2, 64, bin(Op::MulHi, 64, X::V(T0), X::V(T1)));
+                    let mut high = bin(Op::MulHi, 64, X::V(T0), X::V(T1));
+                    if signed {
+                        // A negative number is 2^64 too large when read without its sign.
+                        for (x, y) in [(T0, T1), (T1, T0)] {
+                            let extra = bin(Op::And, 64, bin(Op::Sar, 64, X::V(x), k(63, 32)), X::V(y));
+                            high = bin(Op::Sub, 64, high, extra);
+                        }
+                    }
+                    self.set(2, 64, high);
                 } else {
-                    let up = |x: X| X::Ext(false, w, 2 * w, b(x));
+                    let up = |x: X| X::Ext(signed, w, 2 * w, b(x));
                     self.keep(T0, bin(Op::Mul, 2 * w, up(x), up(y)), 2 * w);
                     let p = if w == 32 { X::V(T0) } else { X::Trunc(32, b(X::V(T0))) };
                     self.set(RAX, w, X::Trunc(w, b(p.clone())));
