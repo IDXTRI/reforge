@@ -17,7 +17,7 @@
 | `src/lift.rs` | Reads the exe, decodes functions, turns machine code into variables and expressions |
 | `src/emit_c.rs` | Turns jumps into loops and ifs, guesses types, writes C |
 | `src/contract.rs` | What a signature does not say: buffer lengths and sensible ranges |
-| `src/engine.rs`, `rt/tj_rt.c` | The tester |
+| `src/engine.rs`, `rt/rf_rt.c` | The tester |
 | `src/check.rs` | Builds both sides, runs the tester, collects results |
 | `src/fuzz.rs` | Random C programs |
 | `src/report.rs`, `assets/` | The report page |
@@ -65,7 +65,7 @@ The exe side is less strict than the C side. There is one build, no undefined-be
 
 ## The survivors
 
-`tajdid plant` makes one small mistake at a time in correct code. These 52 were not caught. We checked each by hand.
+`reforge plant` makes one small mistake at a time in correct code. These 52 were not caught. We checked each by hand.
 
 **Cannot change any answer (42 in Rust, 6 in recovered C)**
 

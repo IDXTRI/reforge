@@ -195,11 +195,11 @@ const theme = (t) => {
   $(".pill").textContent = t === "dark" ? "Light theme" : "Dark theme";
 };
 let kept = null;
-try { kept = localStorage.getItem("tajdid-theme"); } catch {}
+try { kept = localStorage.getItem("reforge-theme"); } catch {}
 theme(kept || "light");
 $(".pill").addEventListener("click", () => {
   const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   const go = () => theme(t);
   document.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches ? document.startViewTransition(go) : go();
-  try { localStorage.setItem("tajdid-theme", t); } catch {}
+  try { localStorage.setItem("reforge-theme", t); } catch {}
 });

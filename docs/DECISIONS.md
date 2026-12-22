@@ -13,7 +13,7 @@ Looked at on 22 December 2026. Figures are the projects' own, from their pages o
 | [Ghidra](https://github.com/NationalSecurityAgency/ghidra) | Turns machine code into readable pseudocode, for many processors | No behaviour test of its own that we found |
 | [LLM4Decompile](https://github.com/albertan017/LLM4Decompile) | Language models that turn machine code into C | Runs the result; its best listed model reaches 64.9% |
 
-These are far larger in what they accept. c2rust handles real C99 programs, and Ghidra handles whole executables. Tajdid handles a small part of C and simple functions.
+These are far larger in what they accept. c2rust handles real C99 programs, and Ghidra handles whole executables. REFORGE handles a small part of C and simple functions.
 
 What we do differently:
 

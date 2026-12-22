@@ -51,7 +51,7 @@ void __sanitizer_cov_trace_pc_guard(uint32_t *g)
         RaiseException(OUT_OF_FUEL, 0, 0, NULL);
 }
 /* Branch counts for the one function that starts at `f`. */
-API uint32_t tj_branches(void *f, uint32_t *hit)
+API uint32_t rf_branches(void *f, uint32_t *hit)
 {
     uint32_t n = (uint32_t)(guards_end - guards), total = 0;
     *hit = 0;
@@ -69,7 +69,7 @@ API uint32_t tj_branches(void *f, uint32_t *hit)
     }
     return total;
 }
-API uint32_t tj_fresh(void)
+API uint32_t rf_fresh(void)
 {
     uint32_t n = fresh;
     fresh = 0;
@@ -83,7 +83,7 @@ static struct { uint8_t *base, *p; size_t size, pages; int live; } block[BLOCKS]
 static int blocks, at_start;
 static uint8_t fill;
 
-void *tj_malloc(size_t size)
+void *rf_malloc(size_t size)
 {
     size_t pages = (size + 4095) / 4096 * 4096, align = 16;
     uint8_t *b, *p;
@@ -107,17 +107,17 @@ void *tj_malloc(size_t size)
     block[blocks++].live = 1;
     return p;
 }
-void *tj_calloc(size_t n, size_t s)
+void *rf_calloc(size_t n, size_t s)
 {
     void *p;
     if (s && n > SIZE_MAX / s)
         return NULL;
-    p = tj_malloc(n * s);
+    p = rf_malloc(n * s);
     if (p)
         memset(p, 0, n * s);
     return p;
 }
-void tj_free(void *p)
+void rf_free(void *p)
 {
     if (!p)
         return;
@@ -160,7 +160,7 @@ typedef uint64_t (*Any)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64
 
 /* On Windows x64 every whole-number argument takes one 64-bit slot and the caller
    cleans up, so passing spare arguments is harmless. */
-API uint64_t tj_call(void *f, const uint64_t *a, int64_t max_fuel, int start, int pattern, Report *r)
+API uint64_t rf_call(void *f, const uint64_t *a, int64_t max_fuel, int start, int pattern, Report *r)
 {
     uint64_t v = 0;
     memset(r, 0, sizeof *r);

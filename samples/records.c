@@ -9,7 +9,7 @@ typedef struct {
     int top;
 } Stack;
 
-/* tajdid: s.top:0..8 */
+/* reforge: s.top:0..8 */
 bool stack_push(Stack *s, int value)
 {
     if (s->top >= STACK_MAX)
@@ -18,7 +18,7 @@ bool stack_push(Stack *s, int value)
     return true;
 }
 
-/* tajdid: s.top:0..8 */
+/* reforge: s.top:0..8 */
 bool stack_pop(Stack *s, int *value)
 {
     if (s->top == 0)
@@ -53,7 +53,7 @@ struct point {
 };
 
 /* Is the point inside the box around a triangle?
-   tajdid: corner[3] */
+   reforge: corner[3] */
 int inside_box(const struct point *corner, const struct point *p)
 {
     int i;

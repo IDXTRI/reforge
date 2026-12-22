@@ -2,7 +2,7 @@
 
 Old C code still runs everywhere, and rewriting it is risky: how do you know the new version behaves the same?
 
-I built Tajdid (Arabic for "renewal") to look at that question. It has two ways in:
+I built REFORGE to look at that question. It has two ways in:
 
 - C source goes in, Rust comes out, safe wherever possible
 - An exe with no source goes in, readable C comes out, for simple functions

@@ -1,4 +1,4 @@
-//! Tajdid: old code in, new code out, and a test that the two behave alike.
+//! REFORGE: old code in, new code out, and a test that the two behave alike.
 
 mod cast;
 mod cfront;
@@ -20,15 +20,15 @@ use std::path::{Path, PathBuf};
 use toolchain::Tools;
 
 const HELP: &str = "\
-Tajdid - renews old C code and tests that the new code behaves the same
+REFORGE - renews old C code and tests that the new code behaves the same
 
-  tajdid translate FILE.c [-o OUT.rs]     write Rust, without testing it
-  tajdid check FILE.c... [--rust MINE.rs] translate, test, print the results
-  tajdid build FILE.c -o OUT.exe          make a small exe without symbols, to recover from
-  tajdid recover FILE.exe [--about NOTES] recover C from a small exe of your own, and test it
-  tajdid report FILE...                   check .c files, recover .exe files, write one HTML page
-  tajdid plant FILE...                    plant mistakes and see if the tester finds them
-  tajdid fuzz N [--exe O1]                write N random C functions and check them; with --exe,
+  reforge translate FILE.c [-o OUT.rs]     write Rust, without testing it
+  reforge check FILE.c... [--rust MINE.rs] translate, test, print the results
+  reforge build FILE.c -o OUT.exe          make a small exe without symbols, to recover from
+  reforge recover FILE.exe [--about NOTES] recover C from a small exe of your own, and test it
+  reforge report FILE...                   check .c files, recover .exe files, write one HTML page
+  reforge plant FILE...                    plant mistakes and see if the tester finds them
+  reforge fuzz N [--exe O1]                write N random C functions and check them; with --exe,
                                           compile them to an exe first and recover them from it
 
 Options:
@@ -280,7 +280,7 @@ fn main() {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(e) => {
-            eprintln!("tajdid: {e}");
+            eprintln!("reforge: {e}");
             std::process::exit(2);
         }
     }

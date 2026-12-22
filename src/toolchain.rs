@@ -14,7 +14,7 @@ fn on_path(exe: &str) -> Option<PathBuf> {
 
 impl Tools {
     pub fn find() -> Result<Tools, String> {
-        let clang = std::env::var_os("TAJDID_CLANG")
+        let clang = std::env::var_os("REFORGE_CLANG")
             .map(PathBuf::from)
             .or_else(|| {
                 ["C:/Program Files", "C:/Program Files (x86)"]
@@ -26,15 +26,15 @@ impl Tools {
                     .find(|p| p.is_file())
             })
             .or_else(|| on_path("clang.exe"))
-            .ok_or("clang not found: install the Clang part of Visual Studio 2022, or set TAJDID_CLANG")?;
-        let rustc = std::env::var_os("TAJDID_RUSTC")
+            .ok_or("clang not found: install the Clang part of Visual Studio 2022, or set REFORGE_CLANG")?;
+        let rustc = std::env::var_os("REFORGE_RUSTC")
             .map(PathBuf::from)
             .or_else(|| on_path("rustc.exe"))
             .or_else(|| {
                 let p = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".cargo/bin/rustc.exe");
                 p.is_file().then_some(p)
             })
-            .ok_or("rustc not found: install Rust, or set TAJDID_RUSTC")?;
+            .ok_or("rustc not found: install Rust, or set REFORGE_RUSTC")?;
         Ok(Tools { clang, rustc })
     }
 

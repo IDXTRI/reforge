@@ -48,6 +48,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reforge"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -99,15 +108,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tajdid"
-version = "0.1.0"
-dependencies = [
- "iced-x86",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -13,15 +13,15 @@ Done:
 
 ## Where the numbers come from
 
-Run from the project folder after `cargo build --release` and `tajdid build samples/lost.c -o out/lost.exe`.
+Run from the project folder after `cargo build --release` and `reforge build samples/lost.c -o out/lost.exe`.
 
 | Number | Command |
 |---|---|
-| 54 and 13 sample functions, `unsafe` counts | `tajdid report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/mistakes.c samples/hard.c out/lost.exe` |
-| 2,000 random C functions | `tajdid fuzz 200 --cases 3000 --seed S`, S from 1 to 10 |
-| 1,112 random exe functions | `tajdid fuzz 200 --cases 3000 --exe O1 --seed S`, S from 1 to 4; `--exe O2 --seed 5`; `--exe Os --seed 6` |
-| 484 planted, Rust | `tajdid plant samples/F.c` for numbers (94, 88 caught), text (124, 118), buffers (179, 162), records (87, 72) |
-| 127 planted, recovered C | `tajdid plant out/lost.exe` |
+| 54 and 13 sample functions, `unsafe` counts | `reforge report samples/numbers.c samples/text.c samples/buffers.c samples/records.c samples/mistakes.c samples/hard.c out/lost.exe` |
+| 2,000 random C functions | `reforge fuzz 200 --cases 3000 --seed S`, S from 1 to 10 |
+| 1,112 random exe functions | `reforge fuzz 200 --cases 3000 --exe O1 --seed S`, S from 1 to 4; `--exe O2 --seed 5`; `--exe Os --seed 6` |
+| 484 planted, Rust | `reforge plant samples/F.c` for numbers (94, 88 caught), text (124, 118), buffers (179, 162), records (87, 72) |
+| 127 planted, recovered C | `reforge plant out/lost.exe` |
 
 Random exe functions, by compiler setting:
 

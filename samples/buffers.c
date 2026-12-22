@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
-/* tajdid: a[n] */
+/* reforge: a[n] */
 long long total(const int *a, size_t n)
 {
     long long sum = 0;
@@ -13,7 +13,7 @@ long long total(const int *a, size_t n)
     return sum;
 }
 
-/* tajdid: a[n] */
+/* reforge: a[n] */
 int find_max(const int *a, int n)
 {
     int i, best;
@@ -26,7 +26,7 @@ int find_max(const int *a, int n)
     return best;
 }
 
-/* tajdid: a[n] */
+/* reforge: a[n] */
 void reverse(int *a, int n)
 {
     int i;
@@ -44,7 +44,7 @@ static void swap(int *x, int *y)
     *y = t;
 }
 
-/* tajdid: a[n] */
+/* reforge: a[n] */
 void bubble_sort(int *a, int n)
 {
     int i, j;
@@ -54,7 +54,7 @@ void bubble_sort(int *a, int n)
                 swap(&a[j], &a[j + 1]);
 }
 
-/* tajdid: a[n] */
+/* reforge: a[n] */
 int binary_search(const int *a, int n, int wanted)
 {
     int low = 0, high = n - 1;
@@ -70,7 +70,7 @@ int binary_search(const int *a, int n, int wanted)
     return -1;
 }
 
-/* tajdid: data[n] */
+/* reforge: data[n] */
 uint32_t crc32(const uint8_t *data, size_t n)
 {
     uint32_t crc = 0xFFFFFFFFu;
@@ -83,7 +83,7 @@ uint32_t crc32(const uint8_t *data, size_t n)
     return ~crc;
 }
 
-/* tajdid: data[n] */
+/* reforge: data[n] */
 uint32_t adler32(const uint8_t *data, size_t n)
 {
     uint32_t a = 1, b = 0;
@@ -96,7 +96,7 @@ uint32_t adler32(const uint8_t *data, size_t n)
 }
 
 /* Run-length packing: pairs of (count, byte).
-   tajdid: in[n] out[n*2] */
+   reforge: in[n] out[n*2] */
 size_t rle_pack(const uint8_t *in, size_t n, uint8_t *out)
 {
     size_t i = 0, o = 0;
@@ -113,7 +113,7 @@ size_t rle_pack(const uint8_t *in, size_t n, uint8_t *out)
 }
 
 /* How often each byte appears.
-   tajdid: data[n] counts[256] */
+   reforge: data[n] counts[256] */
 void histogram(const uint8_t *data, size_t n, unsigned int *counts)
 {
     memset(counts, 0, 256 * sizeof(unsigned int));
@@ -121,7 +121,7 @@ void histogram(const uint8_t *data, size_t n, unsigned int *counts)
         counts[*data++]++;
 }
 
-/* tajdid: n:0..90 */
+/* reforge: n:0..90 */
 unsigned long long fibonacci(int n)
 {
     unsigned long long f[2] = {0, 1};

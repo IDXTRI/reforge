@@ -9,9 +9,9 @@ fn out(name: &str) -> PathBuf {
     d
 }
 
-/// Runs tajdid with its own output folder; returns the exit code and what it printed.
-fn tajdid(name: &str, args: &[&str]) -> (i32, String) {
-    let r = Command::new(env!("CARGO_BIN_EXE_tajdid"))
+/// Runs reforge with its own output folder; returns the exit code and what it printed.
+fn reforge(name: &str, args: &[&str]) -> (i32, String) {
+    let r = Command::new(env!("CARGO_BIN_EXE_reforge"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(args)
         .arg("--out")
@@ -38,7 +38,7 @@ fn count(text: &str, verdict: &str) -> usize {
 
 fn lost(name: &str) -> String {
     let exe = out(name).join("lost.exe").to_string_lossy().into_owned();
-    let (code, text) = tajdid(name, &["build", "samples/lost.c", "-o", &exe]);
+    let (code, text) = reforge(name, &["build", "samples/lost.c", "-o", &exe]);
     assert_eq!(code, 0, "{text}");
     exe
 }
@@ -46,7 +46,7 @@ fn lost(name: &str) -> String {
 #[test]
 fn plain_samples_match() {
     for (file, n) in [("numbers", 10), ("text", 8), ("buffers", 11), ("records", 6)] {
-        let (code, text) = tajdid("plain", &["check", &format!("samples/{file}.c"), "--cases", "3000"]);
+        let (code, text) = reforge("plain", &["check", &format!("samples/{file}.c"), "--cases", "3000"]);
         assert_eq!((code, count(&text, "matches")), (0, n), "{text}");
         assert!(!text.contains("[unsafe]"), "{text}");
     }
@@ -54,7 +54,7 @@ fn plain_samples_match() {
 
 #[test]
 fn memory_mistakes_are_named() {
-    let (code, text) = tajdid("mistakes", &["check", "samples/mistakes.c", "--cases", "3000"]);
+    let (code, text) = reforge("mistakes", &["check", "samples/mistakes.c", "--cases", "3000"]);
     assert_eq!(code, 0, "{text}");
     assert!(line(&text, "unchecked", "use_after_free").contains("E0382"));
     assert!(line(&text, "unchecked", "double_free").contains("E0382"));
@@ -74,7 +74,7 @@ fn memory_mistakes_are_named() {
 
 #[test]
 fn what_we_cannot_do_is_refused() {
-    let (_, text) = tajdid("hard", &["check", "samples/hard.c", "--cases", "3000"]);
+    let (_, text) = reforge("hard", &["check", "samples/hard.c", "--cases", "3000"]);
     for (name, why) in [
         ("list_sum", "a pointer inside a struct"),
         ("average", "floating-point"),
@@ -97,7 +97,7 @@ fn a_wrong_translation_is_caught() {
     std::fs::write(&c, "int clamp(int x, int hi)\n{\n    return x > hi ? hi : x;\n}\n").unwrap();
     let args = |rust: &str| {
         std::fs::write(&rs, rust).unwrap();
-        tajdid("wrong", &["check", c.to_str().unwrap(), "--rust", rs.to_str().unwrap(), "--cases", "3000"])
+        reforge("wrong", &["check", c.to_str().unwrap(), "--rust", rs.to_str().unwrap(), "--cases", "3000"])
     };
     let (code, text) = args("pub fn clamp(x: i32, hi: i32) -> i32 { if x > hi { hi } else { x } }\n");
     assert_eq!((code, count(&text, "matches")), (0, 1), "{text}");
@@ -108,7 +108,7 @@ fn a_wrong_translation_is_caught() {
 
 #[test]
 fn planted_mistakes_are_found() {
-    let (code, text) = tajdid("plant", &["plant", "samples/numbers.c"]);
+    let (code, text) = reforge("plant", &["plant", "samples/numbers.c"]);
     assert_eq!(code, 0, "{text}");
     // The six that survive cannot change any answer; docs/DESIGN.md goes through them.
     assert!(text.contains("94 mistakes planted, 88 caught, 6 survived"), "{text}");
@@ -117,27 +117,27 @@ fn planted_mistakes_are_found() {
 #[test]
 fn an_exe_becomes_c_again() {
     let exe = lost("lost");
-    let (code, text) = tajdid("lost", &["recover", &exe, "--cases", "3000"]);
+    let (code, text) = reforge("lost", &["recover", &exe, "--cases", "3000"]);
     assert_eq!((code, count(&text, "matches"), count(&text, "unchecked")), (0, 11, 2), "{text}");
     // From there it can go on to Rust.
     let c = out("lost").join("lost").join("lost_recovered.c");
-    let (code, text) = tajdid("lost", &["check", c.to_str().unwrap(), "--cases", "3000"]);
+    let (code, text) = reforge("lost", &["check", c.to_str().unwrap(), "--cases", "3000"]);
     assert_eq!((code, count(&text, "matches")), (0, 11), "{text}");
 }
 
 #[test]
 fn wrong_recoveries_are_found() {
     let exe = lost("lost-plant");
-    let (code, text) = tajdid("lost-plant", &["plant", &exe]);
+    let (code, text) = reforge("lost-plant", &["plant", &exe]);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("127 mistakes planted, 119 caught"), "{text}");
 }
 
 #[test]
 fn random_programs_match() {
-    let (code, text) = tajdid("fuzz", &["fuzz", "40", "--seed", "99", "--cases", "1000"]);
+    let (code, text) = reforge("fuzz", &["fuzz", "40", "--seed", "99", "--cases", "1000"]);
     assert!(code == 0 && text.contains(" 0 differ"), "{text}");
-    let (code, text) = tajdid("fuzz", &["fuzz", "60", "--exe", "O1", "--seed", "99", "--cases", "1000"]);
+    let (code, text) = reforge("fuzz", &["fuzz", "60", "--exe", "O1", "--seed", "99", "--cases", "1000"]);
     assert!(code == 0 && text.contains(" 0 differ"), "{text}");
 }
 
@@ -147,7 +147,7 @@ fn the_report_is_one_safe_file() {
     let c = d.join("odd.c");
     std::fs::write(&c, "int odd(int x)\n{\n    /* </script><script>alert(1)</script> */\n    return x & 1;\n}\n")
         .unwrap();
-    let (code, text) = tajdid("report", &["report", c.to_str().unwrap(), "--cases", "500"]);
+    let (code, text) = reforge("report", &["report", c.to_str().unwrap(), "--cases", "500"]);
     assert_eq!(code, 0, "{text}");
     let page = std::fs::read_to_string(d.join("report.html")).unwrap();
     assert!(!page.contains("<script>alert"));

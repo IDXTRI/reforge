@@ -206,7 +206,7 @@ impl G {
 }
 
 fn write_all(n: u64, seed: u64, small: bool, front: &str) -> String {
-    let mut src = String::from("/* Random functions written by `tajdid fuzz`. */\n");
+    let mut src = String::from("/* Random functions written by `reforge fuzz`. */\n");
     for k in 0..n {
         let mut g = G {
             r: (seed * 1_000_003 + k + 1).wrapping_mul(0x9E3779B97F4A7C15) | 1,
@@ -225,7 +225,7 @@ fn write_all(n: u64, seed: u64, small: bool, front: &str) -> String {
         let e = g.expr(if small { 1 } else { 3 });
         write!(
             src,
-            "/* tajdid: a[8] */\n{front}{ret} f{k}({} p0, {} p1, {} p2, unsigned int *a)\n{{\n{}return {e};\n}}\n\n",
+            "/* reforge: a[8] */\n{front}{ret} f{k}({} p0, {} p1, {} p2, unsigned int *a)\n{{\n{}return {e};\n}}\n\n",
             types[0], types[1], types[2], g.out
         )
         .unwrap();

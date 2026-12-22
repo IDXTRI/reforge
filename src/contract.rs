@@ -1,5 +1,5 @@
 //! What a C signature does not say: how long a buffer is, and which numbers make sense.
-//! Written in a comment above the function, for example `tajdid: a[n] s:str x:0..10`.
+//! Written in a comment above the function, for example `reforge: a[n] s:str x:0..10`.
 
 use crate::cast::*;
 use crate::plan::{FnPlan, Ptr};
@@ -31,7 +31,7 @@ pub struct Param {
     pub kind: Kind,
 }
 
-/// The `tajdid:` words in the comment right above line `line` (1-based).
+/// The `reforge:` words in the comment right above line `line` (1-based).
 pub fn comment_above(src: &str, line: u32) -> Option<String> {
     let before: Vec<&str> = src.lines().take(line as usize - 1).collect();
     let before = before.join("\n");
@@ -42,7 +42,7 @@ pub fn comment_above(src: &str, line: u32) -> Option<String> {
         let last = t.lines().last()?;
         last.trim_start().strip_prefix("//")?
     };
-    Some(comment.split("tajdid:").nth(1)?.trim().to_string())
+    Some(comment.split("reforge:").nth(1)?.trim().to_string())
 }
 
 fn range(s: &str) -> Option<(i128, i128)> {
@@ -141,7 +141,7 @@ pub fn params(
                     Len(vec![(1, vec![i + 1])])
                 } else {
                     return Err(format!(
-                        "nothing says how long `{name}` is; add for example `tajdid: {name}[n]` above it"
+                        "nothing says how long `{name}` is; add for example `reforge: {name}[n]` above it"
                     ));
                 };
                 let Some((size, _)) = layout(e, structs) else {

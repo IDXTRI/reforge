@@ -62,8 +62,8 @@ pub fn slashes(p: &Path) -> String {
 
 /// Builds the runtime once per output folder.
 fn runtime(t: &Tools, dir: &Path) -> Result<(), String> {
-    std::fs::write(dir.join("tj_rt.c"), include_str!("../rt/tj_rt.c")).map_err(|e| e.to_string())?;
-    t.clang(dir, &["-O1", "-w", "-c", "tj_rt.c", "-o", "tj_rt.o"])
+    std::fs::write(dir.join("rf_rt.c"), include_str!("../rt/rf_rt.c")).map_err(|e| e.to_string())?;
+    t.clang(dir, &["-O1", "-w", "-c", "rf_rt.c", "-o", "rf_rt.o"])
 }
 
 /// The three builds of one C file. `names` become the entries of the call table.
@@ -71,8 +71,8 @@ pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let table: Vec<String> = names.iter().map(|n| format!("(void *){n}")).collect();
     let unit = format!(
-        "#define malloc tj_malloc\n#define calloc tj_calloc\n#define free tj_free\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n\
-         __declspec(dllexport) void **tj_table(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n",
+        "#define malloc rf_malloc\n#define calloc rf_calloc\n#define free rf_free\n#include \"{}\"\n#undef malloc\n#undef calloc\n#undef free\n\
+         __declspec(dllexport) void **rf_table(void)\n{{\n    static void *t[] = {{{}, 0}};\n    return t;\n}}\n",
         slashes(source),
         table.join(", ")
     );
@@ -81,7 +81,7 @@ pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String
     let key = format!(
         "{}\n{unit}\n{text}\n{}\n{}",
         t.clang.display(),
-        include_str!("../rt/tj_rt.c"),
+        include_str!("../rt/rf_rt.c"),
         include_str!("check.rs")
     );
     let dlls = ["checked", "plain", "fast"].map(|k| dir.join(format!("{stem}_{k}.dll")));
@@ -111,7 +111,7 @@ pub fn build_c(t: &Tools, dir: &Path, stem: &str, source: &Path, names: &[String
                     let dll = format!("{stem}_{k}.dll");
                     let mut a = vec!["-w", "-std=c11", "-shared"];
                     a.extend(flags);
-                    a.extend([unit.as_str(), "tj_rt.o", "-o", dll.as_str()]);
+                    a.extend([unit.as_str(), "rf_rt.o", "-o", dll.as_str()]);
                     t.clang(dir, &a)?;
                     Ok(slashes(&dir.join(&dll)))
                 })
@@ -210,7 +210,7 @@ fn build_rust(
         std::fs::write(dir.join(&module), &src).map_err(|e| e.to_string())?;
         let mut h = format!("{LINT}#[path = \"{module}\"]\nmod new;\n{GLUE}");
         for (n, f, _) in all.iter().filter(|a| !out_names.contains(&a.0)) {
-            h += &wrapper(f, "new", &format!("tj_new_{n}"));
+            h += &wrapper(f, "new", &format!("rf_new_{n}"));
         }
         std::fs::write(dir.join(&harness), h).map_err(|e| e.to_string())?;
         let r = t.rustc(
@@ -494,7 +494,7 @@ pub fn check(t: &Tools, path: &Path, prog: &Program, given: Option<&str>, opt: &
         } else if r.new.is_none() {
             stop("refused", "there is no new version of it".into());
         } else {
-            new = New::Rust { dll: dll.clone(), symbol: format!("tj_new_{}", f.name) };
+            new = New::Rust { dll: dll.clone(), symbol: format!("rf_new_{}", f.name) };
         }
         match params {
             Err(e) if refused.is_none() && r.reason.is_none() => {
@@ -606,7 +606,7 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
         let skip = h.lines().count();
         h += &m;
         for &i in &live {
-            h += &wrapper(&all[i].2, &format!("m{i}"), &format!("tj_m{i}"));
+            h += &wrapper(&all[i].2, &format!("m{i}"), &format!("rf_m{i}"));
         }
         std::fs::write(dir.join("planted.rs"), h).map_err(|e| e.to_string())?;
         let r = t.rustc(
@@ -654,7 +654,7 @@ pub fn plant(t: &Tools, path: &Path, prog: &Program, opt: &Options) -> Result<Ve
         let f = prog.functions.iter().find(|f| f.name == all[i].0).unwrap();
         let ix = names.iter().position(|n| n == &f.name).unwrap();
         let ps = contract_for(prog, &o, f)?;
-        let mut j = job(prog, f, ps, &dlls, ix, New::Rust { dll: dll.clone(), symbol: format!("tj_m{i}") }, opt);
+        let mut j = job(prog, f, ps, &dlls, ix, New::Rust { dll: dll.clone(), symbol: format!("rf_m{i}") }, opt);
         also(&mut j, &all[i].2.print());
         j.stop_at_first = true;
         j.patience = 400;
@@ -704,7 +704,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
     let exe = lift::Exe::read(path)?;
     let all = exe.functions();
     let mut text = format!(
-        "/* Recovered from {} by tajdid. Names and comments were not in the exe. */\n#include <stdint.h>\n",
+        "/* Recovered from {} by reforge. Names and comments were not in the exe. */\n#include <stdint.h>\n",
         path.file_name().unwrap().to_string_lossy()
     );
     let mut out = vec![];
@@ -755,10 +755,10 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
         let mut jobs = vec![];
         let mut owners = vec![];
         let dlls = build_c(t, &dir, &format!("{stem}_recovered"), &file, &names)?;
-        if !dir.join("tj_rt.o").is_file() {
+        if !dir.join("rf_rt.o").is_file() {
             runtime(t, &dir)?;
         }
-        t.clang(&dir, &["-shared", "tj_rt.o", "-o", "tj_rt.dll"])?;
+        t.clang(&dir, &["-shared", "rf_rt.o", "-o", "rf_rt.dll"])?;
         for f in &prog.functions {
             let (rva, l) = &found[&f.name];
             let at = out.iter().position(|r| r.name == f.name).unwrap();
@@ -777,7 +777,7 @@ fn recover_all(t: &Tools, path: &Path, about: &BTreeMap<String, String>, opt: &O
                 old: Old::Exe {
                     path: slashes(&std::path::absolute(path).map_err(|e| e.to_string())?),
                     rva: *rva,
-                    runtime: slashes(&dir.join("tj_rt.dll")),
+                    runtime: slashes(&dir.join("rf_rt.dll")),
                 },
                 new: New::C {
                     checked: dlls[0].clone(),

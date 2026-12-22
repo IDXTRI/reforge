@@ -1,7 +1,7 @@
 /* Whole-number helpers, written the way C code from the 1990s was. */
 #include <stdint.h>
 
-/* tajdid: b:0..64 */
+/* reforge: b:0..64 */
 uint32_t power(uint32_t a, uint32_t b)
 {
     uint32_t r = 1;
@@ -59,7 +59,7 @@ int is_leap(int year)
     return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
 }
 
-/* tajdid: month:0..13 */
+/* reforge: month:0..13 */
 int days_in_month(int month, int year)
 {
     switch (month) {
@@ -75,7 +75,7 @@ int days_in_month(int month, int year)
     }
 }
 
-/* tajdid: n:0..200 */
+/* reforge: n:0..200 */
 int collatz_steps(int n)
 {
     int steps = 0;

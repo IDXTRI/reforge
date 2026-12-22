@@ -1,5 +1,5 @@
 //! Runs an old and a new version of one function on many inputs and compares them.
-//! This half lives in its own process (`tajdid worker`), so a crash or an endless loop
+//! This half lives in its own process (`reforge worker`), so a crash or an endless loop
 //! in the code under test cannot take the tool down.
 
 use crate::cast::{IntTy, Ty};
@@ -143,22 +143,22 @@ impl Lib {
     fn c(path: &str, index: usize) -> Result<Lib, String> {
         let lib = load(path, 0)?;
         unsafe {
-            let table: extern "C" fn() -> *const *mut c_void = std::mem::transmute(symbol(lib, "tj_table")?);
+            let table: extern "C" fn() -> *const *mut c_void = std::mem::transmute(symbol(lib, "rf_table")?);
             Ok(Lib {
-                call: std::mem::transmute::<*mut c_void, Call>(symbol(lib, "tj_call")?),
+                call: std::mem::transmute::<*mut c_void, Call>(symbol(lib, "rf_call")?),
                 func: *table().add(index),
                 lib,
             })
         }
     }
     fn branches(&self) -> (u32, u32) {
-        let Ok(f) = symbol(self.lib, "tj_branches") else { return (0, 0) };
+        let Ok(f) = symbol(self.lib, "rf_branches") else { return (0, 0) };
         let f: extern "C" fn(*mut c_void, *mut u32) -> u32 = unsafe { std::mem::transmute(f) };
         let mut hit = 0;
         (f(self.func, &mut hit), hit)
     }
     fn fresh(&self) -> bool {
-        let Ok(f) = symbol(self.lib, "tj_fresh") else { return false };
+        let Ok(f) = symbol(self.lib, "rf_fresh") else { return false };
         let f: extern "C" fn() -> u32 = unsafe { std::mem::transmute(f) };
         f() > 0
     }
@@ -844,7 +844,7 @@ fn work(job: Job, out: String) -> Result<Outcome, String> {
             let rt = load(runtime, 0)?;
             // DONT_RESOLVE_DLL_REFERENCES: map and relocate the exe without starting it.
             let exe = load(path, 1)?;
-            let call: Call = unsafe { std::mem::transmute(symbol(rt, "tj_call")?) };
+            let call: Call = unsafe { std::mem::transmute(symbol(rt, "rf_call")?) };
             (Lib { call, func: unsafe { exe.byte_add(*rva as usize) }, lib: rt }, None, None)
         }
     };

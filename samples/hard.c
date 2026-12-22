@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* Two rows that trade places: each pointer belongs to two buffers.
-   tajdid: a:str b:str */
+   reforge: a:str b:str */
 int edit_distance(const char *a, const char *b)
 {
     int one[33], two[33];
@@ -34,7 +34,7 @@ int edit_distance(const char *a, const char *b)
 }
 
 /* Looks at numbers as plain bytes.
-   tajdid: words[n] */
+   reforge: words[n] */
 uint32_t hash_words(const uint32_t *words, size_t n)
 {
     const unsigned char *p = (const unsigned char *)words;
@@ -46,7 +46,7 @@ uint32_t hash_words(const uint32_t *words, size_t n)
 }
 
 /* Points at whichever is larger.
-   tajdid: a[1] b[1] */
+   reforge: a[1] b[1] */
 void raise_larger(int *a, int *b)
 {
     int *p = *a > *b ? a : b;

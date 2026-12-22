@@ -41,14 +41,14 @@ pub fn html(files: &[FileReport]) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tajdid report</title>
+<title>REFORGE report</title>
 <style>
 {fonts}{CSS}</style>
 </head>
 <body>
 <div class="wrap">
 <header class="bar">
-<div class="logo"><svg viewBox="0 0 32 32" fill="none" stroke-linecap="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="9" fill="var(--honey-wash)"/><path d="M9 9l14 14" stroke="var(--honey)" stroke-width="3.6"/><path d="M23 9L9 23" stroke="var(--honey-ink)" stroke-width="3.6"/></svg>Tajdid</div>
+<div class="logo"><svg viewBox="0 0 32 32" fill="none" stroke-linecap="round" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="9" fill="var(--honey-wash)"/><path d="M9 9l14 14" stroke="var(--honey)" stroke-width="3.6"/><path d="M23 9L9 23" stroke="var(--honey-ink)" stroke-width="3.6"/></svg>REFORGE</div>
 <button class="pill" type="button">Dark theme</button>
 </header>
 <main>
@@ -77,8 +77,8 @@ pub fn html(files: &[FileReport]) -> String {
 mod tests {
     #[test]
     fn base64_pads() {
-        assert_eq!(super::base64(b"tajdid"), "dGFqZGlk");
-        assert_eq!(super::base64(b"taj!"), "dGFqIQ==");
-        assert_eq!(super::base64(b"tajd!"), "dGFqZCE=");
+        assert_eq!(super::base64(b"forged"), "Zm9yZ2Vk");
+        assert_eq!(super::base64(b"forg"), "Zm9yZw==");
+        assert_eq!(super::base64(b"forge"), "Zm9yZ2U=");
     }
 }

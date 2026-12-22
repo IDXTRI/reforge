@@ -1,4 +1,4 @@
-/* The source we pretend to have lost. `tajdid build` compiles it to an exe without
+/* The source we pretend to have lost. `reforge build` compiles it to an exe without
    symbols; the recovery only ever sees the exe. */
 #include <stdint.h>
 
@@ -106,12 +106,12 @@ KEEP int weekday(int day, int month, int year)
 /* Keeps every function in the exe. There is no C library, so this is the whole program. */
 int start(void)
 {
-    char text[] = "tajdid";
+    char text[] = "reforge";
     int a[4] = {3, 1, 4, 1};
-    uint32_t r = checksum((const uint8_t *)text, 6);
+    uint32_t r = checksum((const uint8_t *)text, 7);
     upper(text);
     add_to_all(a, 4, 2);
     r ^= (uint32_t)clamp((int)r, 1, 100) + gcd(r, 48) + (uint32_t)largest(a, 4) + (uint32_t)text_length(text);
-    r += (uint32_t)count_char(text, 'D') + digits(r) + mix(r) + (uint32_t)is_power_of_two(r);
+    r += (uint32_t)count_char(text, 'R') + digits(r) + mix(r) + (uint32_t)is_power_of_two(r);
     return (int)(r + (uint32_t)weekday(22, 12, 2026));
 }

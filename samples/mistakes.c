@@ -3,7 +3,7 @@
 #include <string.h>
 
 /* Off by one: `<=` reads one element too many.
-   tajdid: a[n] */
+   reforge: a[n] */
 int sum_off_by_one(const int *a, int n)
 {
     int i, sum = 0;
@@ -13,7 +13,7 @@ int sum_off_by_one(const int *a, int n)
 }
 
 /* No room check: a long name runs over the end of `buf`.
-   tajdid: name:str */
+   reforge: name:str */
 int greet_length(const char *name)
 {
     char buf[8];
@@ -53,7 +53,7 @@ int double_free(int x)
 }
 
 /* Forgets to free on the early way out.
-   tajdid: a[n] */
+   reforge: a[n] */
 int leaky_max(const int *a, int n)
 {
     int i, best;
@@ -75,7 +75,7 @@ int leaky_max(const int *a, int n)
 }
 
 /* `best` is never set when every number is negative.
-   tajdid: a[n] */
+   reforge: a[n] */
 int uninitialised_best(const int *a, int n)
 {
     int i, best;
@@ -86,7 +86,7 @@ int uninitialised_best(const int *a, int n)
 }
 
 /* Forgets that `key` may be missing: then it reads a[-1].
-   tajdid: a[n] */
+   reforge: a[n] */
 int value_before(const int *a, int n, int key)
 {
     int i = n - 1;
@@ -96,7 +96,7 @@ int value_before(const int *a, int n, int key)
 }
 
 /* Trusts a length that came from outside.
-   tajdid: packet[8] len:0..255 */
+   reforge: packet[8] len:0..255 */
 int heartbeat(const unsigned char *packet, unsigned char len)
 {
     int i, check = 0;

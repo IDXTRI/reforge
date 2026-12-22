@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <string.h>
 
-/* tajdid: s:str */
+/* reforge: s:str */
 size_t length(const char *s)
 {
     const char *p = s;
@@ -11,7 +11,7 @@ size_t length(const char *s)
     return p - s;
 }
 
-/* tajdid: s:str */
+/* reforge: s:str */
 int to_number(const char *s)
 {
     int sign = 1, n = 0;
@@ -29,7 +29,7 @@ int to_number(const char *s)
     return sign * n;
 }
 
-/* tajdid: s:str */
+/* reforge: s:str */
 void upper(char *s)
 {
     int i;
@@ -39,7 +39,7 @@ void upper(char *s)
     }
 }
 
-/* tajdid: s:str */
+/* reforge: s:str */
 int is_palindrome(const char *s)
 {
     int i = 0, j = (int)strlen(s) - 1;
@@ -50,7 +50,7 @@ int is_palindrome(const char *s)
     return 1;
 }
 
-/* tajdid: a:str b:str */
+/* reforge: a:str b:str */
 int compare(const char *a, const char *b)
 {
     while (*a && *a == *b) {
@@ -60,7 +60,7 @@ int compare(const char *a, const char *b)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
-/* tajdid: s:str */
+/* reforge: s:str */
 int count_words(const char *s)
 {
     int words = 0, inside = 0;
@@ -83,7 +83,7 @@ int count_words(const char *s)
 }
 
 /* Copies at most cap - 1 characters and always ends with a zero.
-   tajdid: dst[cap] src:str */
+   reforge: dst[cap] src:str */
 size_t copy_text(char *dst, size_t cap, const char *src)
 {
     size_t i;
@@ -97,7 +97,7 @@ size_t copy_text(char *dst, size_t cap, const char *src)
 
 static const char HEX[] = "0123456789abcdef";
 
-/* tajdid: in[n] out[n*2+1] */
+/* reforge: in[n] out[n*2+1] */
 void to_hex(const unsigned char *in, size_t n, char *out)
 {
     while (n--) {

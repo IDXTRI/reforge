@@ -1031,7 +1031,7 @@ fn sign(o: Op) -> &'static str {
     }
 }
 
-/// The C for one function. `words` replaces the guessed `tajdid:` line when given.
+/// The C for one function. `words` replaces the guessed `reforge:` line when given.
 pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
     let shape = Shape::new(f)?;
     let body = tidy(shape.tree(0, None, &mut vec![], false)?);
@@ -1186,7 +1186,7 @@ pub fn emit(f: &Lifted, name: &str, words: Option<&str>) -> R<String> {
         Some(w) => int(w, p.ret_signed.unwrap_or(true)),
     };
     let words = words.map(String::from).unwrap_or(guess.join(" "));
-    let note = if words.is_empty() { String::new() } else { format!("/* tajdid: {words} */\n") };
+    let note = if words.is_empty() { String::new() } else { format!("/* reforge: {words} */\n") };
     let params = if params.is_empty() { "void".into() } else { params.join(", ") };
     Ok(format!("{note}{ret} {name}({params})\n{{\n{head}{code}}}\n"))
 }
